@@ -1,0 +1,1746 @@
+"""`DeepseekMoE` on Gaudi: Expert Parallel with dual-track exact and fast device-side execution.
+
+Dual-track modes (controlled by ``DEEPINFER_HPU_EXACT`` and ``DEEPINFER_HPU_MOE_MODE``):
+- ``exact`` (``DEEPINFER_HPU_EXACT=1`` or ``DEEPINFER_HPU_MOE_MODE=exact``): preserves the bit-exact
+  host-planned 48-expert loop baseline.
+- ``native_moe`` (default ``auto`` on HPU): eliminates ``topk_idx.cpu()`` D2H syncs and Python
+  expert loops by calling ``torch.ops.hpu.mixture_of_experts`` directly on Gaudi2 per-row FP8
+  (240.0 ceiling) activations and ``experts.py`` weights (``permuted_weights=True``).
+- ``route_blocks``: pure device-side static-capacity block-routed MoE adapted from
+  1Cat-vLLM-Gaudi's ``device_route_blocks`` for EP8 (filters ``-1`` and non-local expert IDs
+  on-device with zero ``.cpu()`` syncs), using batched 3D ``torch.ops.hpu.fp8_gemm_v2``.
+
+Communication optimization:
+- Per-rank AllGather padding ``width`` is cached per ``input_metadata`` instance (reducing 40
+  ``counts.cpu()`` D2H syncs per step to 1) or fixed via ``DEEPINFER_HPU_MOE_STATIC_WIDTH``.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING, Any
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
+
+from deepinfer.hpu_ops.tpc_kernels import get_custom_op, has_custom_op
+from deepinfer import AttrDict
+from deepinfer.hpu_ops.config import (
+    _env_int,
+    get_direct_moe_cap,
+    get_moe_chunk_size,
+    get_moe_mode,
+    get_moe_static_width,
+    get_route_block_chunk,
+    get_route_block_rows,
+    is_exact_mode,
+    use_expert_n256,
+    use_tpc_kernels,
+    use_route_blocks_bf16_down,
+)
+from deepinfer.worker.hpu_native_replay_runner import is_native_replay_enabled
+from deepinfer.hpu_ops.expert_n256 import routed_experts_n256_grouped_fp8
+from deepinfer.hpu_ops.expand_cache import cached_expand
+from deepinfer.hpu_ops.quant import BLOCK, decode_e4m3, fast_per_row_fp8_cast, per_token_cast
+from deepinfer.hpu_ops.swiglu import swiglu_forward
+from deepinfer.model_executor import eplb
+from deepinfer.model_executor.layers.linear import ReplicatedLinear, get_fp8_cast_params
+from deepinfer.model_executor.models.v4_modules.moe import FusedExperts, TopKGate
+from deepinfer.model_executor.parallel_utils.parallel_state import PG
+from deepinfer.model_executor.utils import reconstruct_param
+
+if TYPE_CHECKING:  # importing it pulls in the CUDA attention kernels
+    from deepinfer.model_executor.input_metadata import InputMetadata
+
+
+_TIGHT_MOE_BUCKETS = (1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+_NATIVE_MOE_MAX_ROWS = 8192
+
+
+@torch._dynamo.disable
+def _ep8_broadcast(buf: torch.Tensor, src_global: int, group: Any) -> torch.Tensor:
+    dist.broadcast(buf, src=src_global, group=group)
+    return buf
+
+
+@torch._dynamo.disable
+def _ep8_reduce(buf: torch.Tensor, dst_global: int, group: Any) -> torch.Tensor:
+    dist.reduce(buf, dst=dst_global, op=dist.ReduceOp.SUM, group=group)
+    return buf
+
+
+@torch._dynamo.disable
+def _ep8_tail_all_gather(local: torch.Tensor, ep_size: int, group: Any) -> torch.Tensor:
+    gathered = torch.empty((ep_size, local.size(1)), dtype=local.dtype, device=local.device)
+    dist.all_gather_into_tensor(gathered, local.contiguous(), group=group)
+    return gathered
+
+
+@torch._dynamo.disable
+def _ep8_tail_reduce_scatter(partial: torch.Tensor, group: Any) -> torch.Tensor:
+    combined = torch.empty((1, partial.size(1)), dtype=partial.dtype, device=partial.device)
+    dist.reduce_scatter_tensor(combined, partial.contiguous(), op=dist.ReduceOp.SUM, group=group)
+    return combined
+
+
+def _bucket(size: int) -> int:
+    """Next power of two, so that eager execution sees few distinct shapes."""
+    value = 1
+    while value < size:
+        value *= 2
+    return value
+
+
+def moe_gather_bucket(size: int) -> int:
+    """Tight MoE padding bucket in fast mode: exact for decode buckets, bounded padding for prefill."""
+    for bucket in _TIGHT_MOE_BUCKETS:
+        if size <= bucket:
+            return bucket
+    if size <= 512:
+        return ((size + 63) // 64) * 64
+    if size <= 2048:
+        return ((size + 255) // 256) * 256
+    return ((size + 511) // 512) * 512
+
+
+def _dense_activation(data: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
+    """A per-token quantised activation as BF16, which holds it exactly."""
+    return (decode_e4m3(data) * sf.repeat_interleave(BLOCK, -1)).to(torch.bfloat16)
+
+
+def _expert_gemm(x: torch.Tensor, weight: torch.Tensor, row_scale: torch.Tensor) -> torch.Tensor:
+    # Converted experts stay within Gaudi2's own FP8 range, so its cast reads them; BF16 holds the product exactly.
+    # The expansion depends only on the weight, so it is cached across steps (`expand_cache.py`).
+    dense = cached_expand(weight, lambda: (weight.float() * row_scale.unsqueeze(1)).to(torch.bfloat16))
+    return torch.mm(x, dense.T)
+
+
+def _default_route_block_rows(routes: int) -> int:
+    configured = get_route_block_rows()
+    if configured > 0:
+        return configured
+    if routes <= 64:
+        return 8
+    if routes <= 512:
+        return 16
+    return 64
+
+
+_PREFILL_A2A_WORKSPACES: dict[tuple[int, int, int, int, int], "_PrefillDedupWorkspace"] = {}
+
+
+class _PrefillDedupWorkspace:
+    """Reusable 2-slot Ping-Pong workspace shared across all MoE layers on one device."""
+
+    def __init__(self, ep_size: int, chunk_size: int, hidden_size: int, num_topk: int, device: torch.device) -> None:
+        self.ep_size = ep_size
+        self.chunk_size = chunk_size
+        self.hidden_size = hidden_size
+        self.total_cols = hidden_size // 4 + 1 + 2 * num_topk
+        max_rows = ep_size * chunk_size
+        self.comm_stream = torch.hpu.Stream()
+        self.recv_buf = [
+            torch.empty((max_rows, self.total_cols), dtype=torch.int32, device=device) for _ in range(2)
+        ]
+        # Trailing row `max_rows` is a permanently zeroed sentinel row for missed ranks.
+        self.return_buf = [
+            torch.zeros((max_rows + 1, hidden_size), dtype=torch.bfloat16, device=device) for _ in range(2)
+        ]
+        self.empty_pkt = self.recv_buf[0][:0]
+        self.empty_out = self.return_buf[0][:0]
+        # Non-empty self-loop dummy packet (expert_ids=-1, weights=0) to avoid 0-numel HCCL tensors.
+        c0 = hidden_size // 4
+        self.dummy_pkt = torch.zeros((1, self.total_cols), dtype=torch.int32, device=device)
+        self.dummy_pkt[:, c0] = torch.tensor(1.0, dtype=torch.float32, device=device).view(torch.int32)
+        self.dummy_pkt[:, c0 + 1 : c0 + 1 + num_topk] = -1
+        self.ev_prep_done = [torch.hpu.Event() for _ in range(2)]
+        self.ev_disp_done = [torch.hpu.Event() for _ in range(2)]
+        self.ev_moe_done = [torch.hpu.Event() for _ in range(2)]
+        self.ev_comb_done = [torch.hpu.Event() for _ in range(2)]
+
+
+def _get_prefill_dedup_workspace(
+    ep_size: int,
+    chunk_size: int,
+    hidden_size: int,
+    num_topk: int,
+    device: torch.device,
+) -> _PrefillDedupWorkspace:
+    dev_idx = 0 if device.index is None else int(device.index)
+    key = (dev_idx, ep_size, chunk_size, hidden_size, num_topk)
+    ws = _PREFILL_A2A_WORKSPACES.get(key)
+    if ws is None:
+        ws = _PrefillDedupWorkspace(ep_size, chunk_size, hidden_size, num_topk, device)
+        _PREFILL_A2A_WORKSPACES[key] = ws
+    return ws
+
+
+class DeepseekMoE(nn.Module):
+    def __init__(self, moe_module: nn.Module, layer_idx: int, cfg: AttrDict) -> None:
+        super().__init__()
+        assert isinstance(moe_module, FusedExperts) and isinstance(moe_module.gate, TopKGate)
+        assert cfg.moe.topk_method == "noaux_tc" and cfg.moe.norm_topk_prob and cfg.moe.scoring_func == "sqrtsoftplus"
+        assert cfg.get("activation_type", "swiglu") == "swiglu"
+        if not (cfg.get("fp8_mlp", False) and cfg.get("mxfp4", False)):
+            raise NotImplementedError("Gaudi MoE supports FP8 activations with MXFP4 checkpoints only")
+        self.layer_idx = layer_idx
+        self.eplb_global_layer_idx = layer_idx
+        self.is_last_moe_layer = False
+        self.hidden_size = moe_module.n_embed
+        self.num_routed_experts = self.num_logical_experts = moe_module.n_logical_routed_experts
+        self.num_physical_experts = moe_module.n_routed_experts
+        self.num_extra_experts = self.num_physical_experts - self.num_logical_experts
+        self.num_shared_experts = moe_module.n_shared_experts
+        self.num_topk = cfg.moe.num_experts_per_tok
+        self.routed_scaling_factor = cfg.moe.routed_scaling_factor
+        self.swiglu_clamp_value = moe_module.swiglu_clamp_value
+        self.use_mega_moe = False
+        self.simulated_imbalance_ratio = 0.0
+
+        self.ep_group = PG.expert_parallel_group()
+        self.ep_rank, self.ep_size = self.ep_group.rank(), self.ep_group.size()
+        assert self.num_physical_experts % self.ep_size == 0
+        self.num_local_physical_experts = self.num_physical_experts // self.ep_size
+        self.first_expert = self.ep_rank * self.num_local_physical_experts
+
+        # HF loading fills these in the Gaudi expert layout (hpu_ops/experts.py):
+        # weight E4M3 [n_local, out, in] (magnitude <= 192 <= 240), sf FP32 [n_local, out].
+        self.gate_up_proj_weight = reconstruct_param(moe_module.linear1.weight)
+        self.down_proj_weight = reconstruct_param(moe_module.linear2.weight)
+        q13 = getattr(moe_module.linear1, "n256_q", None)
+        q2 = getattr(moe_module.linear2, "n256_q", None)
+        self._use_n256 = use_expert_n256() and q13 is not None and q2 is not None
+        if self._use_n256:
+            self.register_buffer("n256_q13", q13, persistent=False)
+            self.register_buffer("n256_s13", moe_module.linear1.n256_s, persistent=False)
+            self.register_buffer("n256_ch13", moe_module.linear1.n256_channel, persistent=False)
+            self.register_buffer("n256_q2", q2, persistent=False)
+            self.register_buffer("n256_s2", moe_module.linear2.n256_s, persistent=False)
+            self.register_buffer("n256_ch2", moe_module.linear2.n256_channel, persistent=False)
+        self.gate = ReplicatedLinear(moe_module.n_embed, self.num_routed_experts, use_fp32_output=True, weight=moe_module.gate.Wgate.weight)
+        self._gate_weight_bf16: torch.Tensor | None = None
+        if self.gate.weight.dtype != torch.bfloat16 and self.gate.weight.device.type != "meta":
+            self.register_buffer("_gate_weight_bf16", self.gate.weight.to(torch.bfloat16), persistent=False)
+        bias = getattr(moe_module.gate, "e_score_correction_bias", None)
+        self.e_score_correction_bias = reconstruct_param(bias) if bias is not None else None
+
+        self.has_shared = self.num_shared_experts > 0
+        if self.has_shared:
+            shared = moe_module.shared_experts[0]
+            first, second = shared.linear1.weight, shared.linear2.weight
+            self.shared_gate_up_proj = ReplicatedLinear(first.shape[1], first.shape[0], weight=first)
+            self.shared_down_proj = ReplicatedLinear(second.shape[1], second.shape[0], weight=second)
+
+        self._cached_w13_views: tuple[torch.Tensor, ...] | None = None
+        self._cached_w2_views: tuple[torch.Tensor, ...] | None = None
+        self._cached_w13_scale_views: tuple[torch.Tensor, ...] | None = None
+        self._cached_w2_scale_views: tuple[torch.Tensor, ...] | None = None
+
+    def _ensure_expert_weight_views(self) -> None:
+        if self._cached_w13_views is not None:
+            return
+        n_local = self.num_local_physical_experts
+        self._cached_w13_views = tuple(self.gate_up_proj_weight[i] for i in range(n_local))
+        self._cached_w2_views = tuple(self.down_proj_weight[i] for i in range(n_local))
+        self._cached_w13_scale_views = tuple(self.gate_up_proj_weight.sf[i] for i in range(n_local))
+        self._cached_w2_scale_views = tuple(self.down_proj_weight.sf[i] for i in range(n_local))
+
+    def fused_norm_cast_kwargs(self, num_tokens: int) -> dict[str, Any]:
+        return {}
+
+    def allocate_userbuffer(self) -> None:
+        """There are no communication buffers to reserve."""
+
+    def gate_forward(self, hidden_states: torch.Tensor, input_metadata: InputMetadata) -> tuple[torch.Tensor, torch.Tensor]:
+        """Top-k experts per token: the correction bias picks them, the weights come from the unbiased
+        scores. Tokens outside `valid_token_mask` get expert -1 and weight 0."""
+        images_seq_mask = getattr(input_metadata, "images_seq_mask", None)
+        # A text-only batch still carries an all-false mask from the VL metadata path, so only a
+        # mask that actually selects image tokens counts as image routing.
+        if images_seq_mask is not None and not torch.compiler.is_compiling() and bool(images_seq_mask.any()):
+            raise NotImplementedError("image routing is not ported to Gaudi")
+        gate_bf16 = getattr(self, "_gate_weight_bf16", None)
+        if (
+            not is_exact_mode()
+            and gate_bf16 is not None
+            and hidden_states.dtype == torch.bfloat16
+            and self.gate.bias is None
+        ):
+            logits = torch.mm(hidden_states.reshape(-1, self.hidden_size), gate_bf16.T).float()
+            if hidden_states.ndim != 2:
+                logits = logits.reshape(*hidden_states.shape[:-1], self.num_routed_experts)
+        else:
+            logits = self.gate(hidden_states)
+        force_random = getattr(input_metadata, "gate_force_random", None)
+        tpc_eligible = (
+            not is_exact_mode()
+            and use_tpc_kernels()
+            and force_random is None
+            and self.num_routed_experts == 384
+            and self.num_topk == 6
+            and self.routed_scaling_factor == 1.5
+            and self.e_score_correction_bias is not None
+            and 1 <= hidden_states.size(0) <= 16384
+        )
+        if tpc_eligible and has_custom_op("custom_deepseek_v41_router_logits_top6_gaudi2"):
+            router_op = get_custom_op("custom_deepseek_v41_router_logits_top6_gaudi2")
+            bias_f32 = self.e_score_correction_bias.float().contiguous()
+            imask = (
+                images_seq_mask.to(torch.bool).contiguous()
+                if images_seq_mask is not None
+                else torch.zeros((hidden_states.size(0),), dtype=torch.bool, device=hidden_states.device)
+            )
+            indices, weights = router_op(logits.float().contiguous(), bias_f32, bias_f32, imask)
+        elif tpc_eligible and has_custom_op("custom_deepseek_v41_router_top6_gaudi2"):
+            scores = F.softplus(logits).sqrt()
+            router_op = get_custom_op("custom_deepseek_v41_router_top6_gaudi2")
+            bias_f32 = self.e_score_correction_bias.float().contiguous()
+            imask = (
+                images_seq_mask.to(torch.bool).contiguous()
+                if images_seq_mask is not None
+                else torch.zeros((hidden_states.size(0),), dtype=torch.bool, device=hidden_states.device)
+            )
+            indices, weights = router_op(scores.float().contiguous(), bias_f32, bias_f32, imask)
+        else:
+            scores = F.softplus(logits).sqrt()
+            selection = scores if self.e_score_correction_bias is None else scores + self.e_score_correction_bias
+            if force_random is not None and force_random.size(0) == selection.size(0):
+                # Memory profiling asks for spread-out routing on dummy tokens.
+                selection = torch.where(force_random[:, None], torch.rand_like(selection), selection)
+            indices = selection.topk(self.num_topk, dim=-1).indices
+            weights = scores.gather(1, indices)
+            weights = weights / (weights.sum(-1, keepdim=True) + 1e-20) * self.routed_scaling_factor
+        mask = getattr(input_metadata, "valid_token_mask", None)
+        if mask is not None and mask.size(0) == indices.size(0):
+            indices = torch.where(mask[:, None], indices, -1)
+            weights = torch.where(mask[:, None], weights, 0.0)
+        indices_i32 = indices.to(torch.int32)
+        if not is_exact_mode() and self.ep_size > 1:
+            expert_lb = eplb.current()
+            if expert_lb is not None and (
+                self.num_extra_experts > 0
+                or expert_lb.has_rearrangement
+                or bool(
+                    os.environ.get("DEEPINFER_HPU_EPLB_STATIC_MAP", "").strip()
+                    or os.environ.get("DEEPINFER_EPLB_STATIC_MAP_PATH", "").strip()
+                )
+            ):
+                layer_eplb = expert_lb.layer(self.eplb_global_layer_idx)
+                flat_l = torch.where(indices_i32 >= 0, indices_i32, 0).reshape(-1).to(torch.int64)
+                l2p = layer_eplb.logical_to_physical_map.to(torch.int32)
+                if int(l2p.shape[1]) == 1:
+                    # Pure 1-to-1 permutation (+0 extra slots): single index_select with zero remainder/arange overhead.
+                    phys = l2p[:, 0].index_select(0, flat_l).view_as(indices_i32)
+                else:
+                    cnt = layer_eplb.logical_count.to(torch.int32).index_select(0, flat_l).clamp_min(1)
+                    tok_ids = (
+                        torch.arange(indices_i32.shape[0], device=indices_i32.device, dtype=torch.int32)[:, None]
+                        .expand_as(indices_i32)
+                        .reshape(-1)
+                    )
+                    slot = torch.remainder(tok_ids + int(self.ep_rank), cnt)
+                    flat_p = (flat_l.to(torch.int32) * int(l2p.shape[1]) + slot).to(torch.int64)
+                    phys = l2p.reshape(-1).index_select(0, flat_p).view_as(indices_i32)
+                indices_i32 = torch.where(indices_i32 >= 0, phys, indices_i32)
+        return indices_i32, weights
+
+    def _all_gather(self, x: torch.Tensor) -> torch.Tensor:
+        if self.ep_size == 1:
+            return x
+        if torch.compiler.is_compiling() and os.environ.get("DEEPINFER_HPU_FUNC_COLLECTIVES", "1") == "1":
+            from torch.distributed import _functional_collectives as fcol
+
+            return fcol.wait_tensor(fcol.all_gather_tensor(x.contiguous(), gather_dim=0, group=self.ep_group))
+        out = torch.empty((self.ep_size * x.size(0), *x.shape[1:]), dtype=x.dtype, device=x.device)
+        dist.all_gather_into_tensor(out, x.contiguous(), group=self.ep_group)
+        return out
+
+    def _pad(self, x: torch.Tensor, width: int, fill: int = 0) -> torch.Tensor:
+        out = torch.full((width, *x.shape[1:]), fill, dtype=x.dtype, device=x.device)
+        out[: x.size(0)] = x
+        return out
+
+    def _activate_and_cast(self, gate_up: torch.Tensor, topk_weights: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        inner = swiglu_forward(gate_up, "bf16", topk_weights=topk_weights, clamp_value=self.swiglu_clamp_value)
+        if is_exact_mode():
+            return per_token_cast(inner, **get_fp8_cast_params())
+        return fast_per_row_fp8_cast(inner)
+
+    def routed_experts_forward(
+        self, data: torch.Tensor, sf: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor
+    ) -> torch.Tensor:
+        """Exact baseline: weighted sum of this rank's experts for every gathered token, FP32 `[tokens, hidden]`."""
+        x = _dense_activation(data, sf)
+        partial = torch.zeros(x.size(0), self.hidden_size, dtype=torch.float32, device=x.device)
+        # Which local expert sees which rows is decided on the host. Both tensors travel in one
+        # transfer: on Gaudi2 every `.cpu()` drains the queue, so two calls cost two drains.
+        packed = torch.cat(
+            [topk_idx.reshape(-1).view(torch.uint8), topk_weights.reshape(-1).view(torch.uint8)]
+        ).cpu()
+        index_bytes = topk_idx.numel() * topk_idx.element_size()
+        host_idx = packed[:index_bytes].view(torch.int32).reshape(topk_idx.shape)
+        host_weights = packed[index_bytes:].view(torch.float32).reshape(topk_weights.shape)
+        # The host decides which local expert sees which rows, and the rows and their weights then
+        # travel to the card in one transfer instead of two per expert.
+        plans: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        for local in range(self.num_local_physical_experts):
+            hit = host_idx == self.first_expert + local
+            rows = hit.any(1).nonzero().flatten()
+            if not rows.numel():
+                continue
+            size = _bucket(rows.numel())
+            picked = torch.cat([rows, rows[:1].expand(size - rows.numel())])
+            weight = (host_weights[picked] * hit[picked]).sum(1)
+            weight[rows.numel() :] = 0  # padding rows contribute exactly zero
+            plans.append((local, picked, weight))
+        if not plans:
+            return partial
+        all_picked = torch.cat([picked for _, picked, _ in plans]).to(x.device)
+        all_weight = torch.cat([weight for _, _, weight in plans]).to(x.device)
+        # One gather for every expert's rows instead of one per expert; the rows and their order
+        # are the same, so each expert still sees exactly the tensor it saw before.
+        all_rows = x.index_select(0, all_picked)
+        outs: list[torch.Tensor] = []
+        offset = 0
+        for local, picked, _ in plans:
+            width = picked.numel()
+            rows = all_rows[offset : offset + width]
+            weight_device = all_weight[offset : offset + width]
+            offset += width
+            first = _expert_gemm(rows, self.gate_up_proj_weight[local], self.gate_up_proj_weight.sf[local])
+            down_in = self._activate_and_cast(first, weight_device)
+            outs.append(
+                _expert_gemm(_dense_activation(*down_in), self.down_proj_weight[local], self.down_proj_weight.sf[local])
+            )
+        # One scatter-add instead of one per expert. The concatenated rows keep the experts in
+        # order, so a row's contributions are still accumulated in expert order.
+        partial.index_add_(0, all_picked, torch.cat(outs).float())
+        return partial
+
+    def routed_experts_native_moe(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fast path A: fused Habana ``torch.ops.hpu.mixture_of_experts`` (zero host sync)."""
+        if x_fp8.size(0) == 0:
+            return torch.empty((0, self.hidden_size), dtype=torch.float32, device=x_fp8.device)
+        self._ensure_expert_weight_views()
+        n_local = self.num_local_physical_experts
+        local_idx = topk_idx - self.first_expert
+        is_local = (local_idx >= 0) & (local_idx < n_local)
+        # HPU FP8 mixture_of_experts indexes w12/w3 directly without subtracting experts_min;
+        # shift to [0, n_local - 1] and send non-local/-1 routes to sentinel n_local with weight 0.
+        safe_idx = torch.where(is_local, local_idx, n_local).to(torch.int64)
+        safe_weights = torch.where(is_local, topk_weights, 0.0).to(torch.bfloat16)
+        if is_exact_mode():
+            extra: dict[str, Any] = {}
+            chunk_size = get_moe_chunk_size()
+            if chunk_size > 0:
+                extra["chunk_size"] = chunk_size
+                extra["total_experts"] = n_local
+            out = torch.ops.hpu.mixture_of_experts(
+                hidden_states=x_fp8,
+                expert_routing_table=safe_idx,
+                router_weights=safe_weights,
+                w12=self._cached_w13_views,
+                w3=self._cached_w2_views,
+                d_scale_hidden_states=x_scale,
+                d_scale_w12=self._cached_w13_scale_views,
+                d_scale_w3=self._cached_w2_scale_views,
+                permuted_weights=True,
+                activation="silu",
+                experts_min=0,
+                experts_max=n_local - 1,
+                **extra,
+            )
+            return out.float()
+
+        # Omit chunk_size completely in fast mode (passing chunk_size=16384 triggers a 14x perf cliff
+        # on Gaudi2); slice >8192 rows into <=8192-row chunks instead.
+        num_rows = x_fp8.size(0)
+        if num_rows <= _NATIVE_MOE_MAX_ROWS:
+            return torch.ops.hpu.mixture_of_experts(
+                hidden_states=x_fp8,
+                expert_routing_table=safe_idx,
+                router_weights=safe_weights,
+                w12=self._cached_w13_views,
+                w3=self._cached_w2_views,
+                d_scale_hidden_states=x_scale,
+                d_scale_w12=self._cached_w13_scale_views,
+                d_scale_w3=self._cached_w2_scale_views,
+                permuted_weights=True,
+                activation="silu",
+                experts_min=0,
+                experts_max=n_local - 1,
+            )
+        chunks: list[torch.Tensor] = []
+        for start in range(0, num_rows, _NATIVE_MOE_MAX_ROWS):
+            stop = min(start + _NATIVE_MOE_MAX_ROWS, num_rows)
+            chunks.append(
+                torch.ops.hpu.mixture_of_experts(
+                    hidden_states=x_fp8[start:stop],
+                    expert_routing_table=safe_idx[start:stop],
+                    router_weights=safe_weights[start:stop],
+                    w12=self._cached_w13_views,
+                    w3=self._cached_w2_views,
+                    d_scale_hidden_states=x_scale[start:stop],
+                    d_scale_w12=self._cached_w13_scale_views,
+                    d_scale_w3=self._cached_w2_scale_views,
+                    permuted_weights=True,
+                    activation="silu",
+                    experts_min=0,
+                    experts_max=n_local - 1,
+                )
+            )
+        return torch.cat(chunks, dim=0)
+
+    def _direct_batched_window(
+        self,
+        x_u8: torch.Tensor,
+        x_scale: torch.Tensor,
+        topk_weights_flat: torch.Tensor,
+        order: torch.Tensor,
+        route_starts: torch.Tensor,
+        counts: torch.Tensor,
+        safe_e: torch.Tensor,
+        local_pos: torch.Tensor,
+        is_local_flat: torch.Tensor,
+        offset: int,
+        width: int,
+        m: int,
+        k: int,
+    ) -> torch.Tensor:
+        """Compute one ``[e_local, width]`` capacity slice via zero-copy batched ``fp8_gemm_v2``."""
+        device = x_u8.device
+        e_local = self.num_local_physical_experts
+        inter = self.down_proj_weight.shape[2]
+        routes = m * k
+
+        rel_pos = local_pos - offset
+        route_in_slice = is_local_flat & (rel_pos >= 0) & (rel_pos < width)
+        inv_flat = torch.where(route_in_slice, safe_e.to(torch.int32) * width + rel_pos, 0).long()
+
+        r_idx = offset + torch.arange(width, dtype=torch.int32, device=device)
+        valid = r_idx[None, :] < counts[:, None]
+        sorted_pos = (route_starts[:, None] + r_idx[None, :]).clamp(0, routes - 1).long()
+        slot = order.index_select(0, sorted_pos.reshape(-1)).reshape(e_local, width)
+        flat_tok = (slot // k).reshape(-1).long()
+
+        a_fp8 = x_u8.index_select(0, flat_tok).reshape(e_local, width, self.hidden_size).view(torch.float8_e4m3fn)
+        a_scale = x_scale.index_select(0, flat_tok).reshape(e_local, width, 1)
+        rw = topk_weights_flat.index_select(0, slot.reshape(-1).long()).reshape(e_local, width)
+        rw = torch.where(valid, rw, 0.0).unsqueeze(-1)
+
+        s13 = self.gate_up_proj_weight.sf.unsqueeze(1)
+        gate_up = torch.ops.hpu.fp8_gemm_v2(
+            a_fp8, False, self.gate_up_proj_weight, True, None, torch.bfloat16, a_scale, s13, None, False
+        )
+        gate, up = gate_up.chunk(2, dim=-1)
+        gate_f = gate.float()
+        up_f = up.float()
+        if self.swiglu_clamp_value is not None:
+            gate_f = gate_f.clamp(max=self.swiglu_clamp_value)
+            up_f = up_f.clamp(-self.swiglu_clamp_value, self.swiglu_clamp_value)
+        mid = (F.silu(gate_f) * up_f * rw.float()).to(torch.bfloat16)
+
+        if (
+            use_tpc_kernels()
+            and has_custom_op("custom_deepseek_v41_dynamic_quant_bf16_gaudi2")
+            and inter % 128 == 0
+        ):
+            dq = get_custom_op("custom_deepseek_v41_dynamic_quant_bf16_gaudi2")
+            in_fp8, in_scale = dq(mid.reshape(e_local * width, inter).contiguous())
+        else:
+            in_fp8, in_scale = fast_per_row_fp8_cast(mid.reshape(e_local * width, inter))
+
+        s2 = self.down_proj_weight.sf.unsqueeze(1)
+        down = torch.ops.hpu.fp8_gemm_v2(
+            in_fp8.reshape(e_local, width, inter),
+            False,
+            self.down_proj_weight,
+            True,
+            None,
+            torch.bfloat16,
+            in_scale.reshape(e_local, width, 1),
+            s2,
+            None,
+            False,
+        )
+        gathered = down.reshape(e_local * width, self.hidden_size).index_select(0, inv_flat)
+        return torch.where(route_in_slice.unsqueeze(-1), gathered, 0.0).reshape(m, k, self.hidden_size).float().sum(dim=1)
+
+    def _direct_overflow_tail(
+        self,
+        x_u8: torch.Tensor,
+        x_scale: torch.Tensor,
+        topk_weights_flat: torch.Tensor,
+        order: torch.Tensor,
+        route_starts: torch.Tensor,
+        counts: torch.Tensor,
+        safe_e: torch.Tensor,
+        local_pos: torch.Tensor,
+        is_local_flat: torch.Tensor,
+        cap: int,
+        tail_rows: int,
+        n_tail: int,
+        m: int,
+        k: int,
+    ) -> torch.Tensor:
+        """Static-shape lossless tail pass for compiled routes exceeding per-expert ``cap`` (without scatter/index_add)."""
+        device = x_u8.device
+        e_local = self.num_local_physical_experts
+        inter = self.down_proj_weight.shape[2]
+        routes = m * k
+
+        ov_counts = (counts - cap).clamp_min(0)
+        ov_block_counts = (ov_counts + tail_rows - 1) // tail_rows
+        ov_block_ends = ov_block_counts.cumsum(0, dtype=torch.int32)
+        ov_block_starts = ov_block_ends - ov_block_counts
+
+        rel_ov = local_pos - cap
+        ov_pos = ov_block_starts.index_select(0, safe_e) * tail_rows + rel_ov
+        in_tail = is_local_flat & (rel_ov >= 0) & (ov_pos >= 0) & (ov_pos < n_tail * tail_rows)
+        inv_tail = torch.where(in_tail, ov_pos, 0).long()
+
+        blk = torch.arange(n_tail, dtype=torch.int32, device=device)
+        owners = (blk[:, None] >= ov_block_ends[None]).sum(-1, dtype=torch.int32)
+        safe_owners = owners.clamp(max=e_local - 1).long()
+        rel_block = blk - ov_block_starts[safe_owners]
+        local_row = rel_block[:, None] * tail_rows + torch.arange(tail_rows, dtype=torch.int32, device=device)[None]
+        c_valid = (owners[:, None] < e_local) & (local_row < ov_counts[safe_owners, None])
+        sorted_pos = (route_starts[safe_owners, None] + cap + local_row).clamp(0, routes - 1).long()
+        slots = order.index_select(0, sorted_pos.reshape(-1)).reshape(n_tail, tail_rows)
+        flat_tok = (slots // k).reshape(-1).long()
+
+        a_fp8 = x_u8.index_select(0, flat_tok).reshape(n_tail, tail_rows, self.hidden_size).view(torch.float8_e4m3fn)
+        a_scale = x_scale.index_select(0, flat_tok).reshape(n_tail, tail_rows, 1)
+        w13_g = self.gate_up_proj_weight.view(torch.uint8).index_select(0, safe_owners).view(torch.float8_e4m3fn)
+        s13_g = self.gate_up_proj_weight.sf.index_select(0, safe_owners).unsqueeze(1)
+        gate_up = torch.ops.hpu.fp8_gemm_v2(
+            a_fp8, False, w13_g, True, None, torch.bfloat16, a_scale, s13_g, None, False
+        )
+        rw = topk_weights_flat.index_select(0, slots.reshape(-1).long()).reshape(n_tail, tail_rows)
+        rw = torch.where(c_valid, rw, 0.0).unsqueeze(-1)
+        gate, up = gate_up.chunk(2, dim=-1)
+        gate_f = gate.float()
+        up_f = up.float()
+        if self.swiglu_clamp_value is not None:
+            gate_f = gate_f.clamp(max=self.swiglu_clamp_value)
+            up_f = up_f.clamp(-self.swiglu_clamp_value, self.swiglu_clamp_value)
+        mid = (F.silu(gate_f) * up_f * rw.float()).to(torch.bfloat16)
+
+        if (
+            use_tpc_kernels()
+            and has_custom_op("custom_deepseek_v41_dynamic_quant_bf16_gaudi2")
+            and inter % 128 == 0
+        ):
+            dq = get_custom_op("custom_deepseek_v41_dynamic_quant_bf16_gaudi2")
+            in_fp8, in_scale = dq(mid.reshape(n_tail * tail_rows, inter).contiguous())
+        else:
+            in_fp8, in_scale = fast_per_row_fp8_cast(mid.reshape(n_tail * tail_rows, inter))
+
+        w2_g = self.down_proj_weight.view(torch.uint8).index_select(0, safe_owners).view(torch.float8_e4m3fn)
+        s2_g = self.down_proj_weight.sf.index_select(0, safe_owners).unsqueeze(1)
+        down = torch.ops.hpu.fp8_gemm_v2(
+            in_fp8.reshape(n_tail, tail_rows, inter),
+            False,
+            w2_g,
+            True,
+            None,
+            torch.bfloat16,
+            in_scale.reshape(n_tail, tail_rows, 1),
+            s2_g,
+            None,
+            False,
+        )
+        gathered = down.reshape(n_tail * tail_rows, self.hidden_size).index_select(0, inv_tail)
+        return torch.where(in_tail.unsqueeze(-1), gathered, 0.0).reshape(m, k, self.hidden_size).float().sum(dim=1)
+
+    def _direct_batched_chunk(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        m, k = topk_idx.shape
+        device = x_fp8.device
+        e_local = self.num_local_physical_experts
+        cap_override = get_direct_moe_cap()
+        if cap_override > 0:
+            cap = cap_override
+        elif m <= 64:
+            cap = min(max(m, 8), 64)
+        elif m <= 384:
+            cap = max(1, _env_int("DEEPINFER_HPU_DIRECT_MOE_CAP_C64", 96))
+        else:
+            cap = max(1, _env_int("DEEPINFER_HPU_DIRECT_MOE_CAP_C128", 128))
+
+        routes = m * k
+        local_ids = topk_idx - self.first_expert
+        is_local = (local_ids >= 0) & (local_ids < e_local)
+        is_local_flat = is_local.reshape(-1)
+        flat_local = torch.where(is_local_flat, local_ids.reshape(-1), e_local).to(torch.int32)
+        expert_range = torch.arange(e_local, dtype=torch.int32, device=device)
+        counts = (flat_local[None] == expert_range[:, None]).sum(-1, dtype=torch.int32)
+        route_ends = counts.cumsum(0, dtype=torch.int32)
+        route_starts = route_ends - counts
+        route_arange = torch.arange(routes, dtype=torch.int32, device=device)
+        keys = flat_local * routes + route_arange
+        order = keys.sort().values.remainder(routes)
+
+        sorted_rank = torch.empty(routes, dtype=torch.int32, device=device)
+        sorted_rank.scatter_(0, order.long(), route_arange)
+        safe_e = flat_local.clamp(max=e_local - 1).long()
+        local_pos = sorted_rank - route_starts.index_select(0, safe_e)
+
+        x_u8 = x_fp8.view(torch.uint8)
+        weights_flat = topk_weights.reshape(-1)
+        acc = self._direct_batched_window(
+            x_u8, x_scale, weights_flat, order, route_starts, counts, safe_e, local_pos, is_local_flat, 0, cap, m, k
+        )
+
+        if not torch.compiler.is_compiling():
+            max_cnt = int(counts.max().item()) if routes > 0 else 0
+            for offset in range(cap, max_cnt, cap):
+                acc = acc + self._direct_batched_window(
+                    x_u8,
+                    x_scale,
+                    weights_flat,
+                    order,
+                    route_starts,
+                    counts,
+                    safe_e,
+                    local_pos,
+                    is_local_flat,
+                    offset,
+                    cap,
+                    m,
+                    k,
+                )
+        else:
+            if m <= 64:
+                tail_rows = 64
+                n_tail = (
+                    (max(0, routes - cap) + tail_rows - 1) // tail_rows
+                    if os.environ.get("DEEPINFER_HPU_MOE_ALLOW_DUP_COMPILE", "0") == "1"
+                    else 0
+                )
+            elif m <= 384:
+                tail_rows = max(1, _env_int("DEEPINFER_HPU_DIRECT_MOE_TAIL_C64", 96))
+                n_tail = max(0, _env_int("DEEPINFER_HPU_DIRECT_MOE_NTAIL_C64", 3))
+                if os.environ.get("DEEPINFER_HPU_MOE_ALLOW_DUP_COMPILE", "0") == "1":
+                    n_tail = (max(0, routes - cap) + tail_rows - 1) // tail_rows
+            else:
+                tail_rows = max(1, _env_int("DEEPINFER_HPU_DIRECT_MOE_TAIL_C128", 128))
+                n_tail = max(0, _env_int("DEEPINFER_HPU_DIRECT_MOE_NTAIL_C128", 5))
+                if os.environ.get("DEEPINFER_HPU_MOE_ALLOW_DUP_COMPILE", "0") == "1":
+                    n_tail = (max(0, routes - cap) + tail_rows - 1) // tail_rows
+            if n_tail > 0:
+                acc = acc + self._direct_overflow_tail(
+                    x_u8,
+                    x_scale,
+                    weights_flat,
+                    order,
+                    route_starts,
+                    counts,
+                    safe_e,
+                    local_pos,
+                    is_local_flat,
+                    cap,
+                    tail_rows,
+                    n_tail,
+                    m,
+                    k,
+                )
+
+        return acc.to(torch.bfloat16)
+
+    def routed_experts_direct_batched(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-copy 3D batched ``fp8_gemm_v2`` + inverse-gather MoE compatible with Synapse 1.16.0+."""
+        m = topk_idx.size(0)
+        if m == 0:
+            return torch.empty((0, self.hidden_size), dtype=torch.bfloat16, device=x_fp8.device)
+        if m <= 768:
+            return self._direct_batched_chunk(x_fp8, x_scale, topk_idx, topk_weights)
+        chunks = [
+            self._direct_batched_chunk(
+                x_fp8[start : min(start + 768, m)],
+                x_scale[start : min(start + 768, m)],
+                topk_idx[start : min(start + 768, m)],
+                topk_weights[start : min(start + 768, m)],
+            )
+            for start in range(0, m, 768)
+        ]
+        return torch.cat(chunks, dim=0)
+
+    def routed_experts_route_blocks(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fast path B: pure device-side static-capacity block-routed MoE (zero ``.cpu()`` sync)."""
+        m, k = topk_idx.shape
+        device = x_fp8.device
+        if m == 0:
+            return torch.empty((0, self.hidden_size), dtype=torch.float32, device=device)
+
+        e_local = self.num_local_physical_experts
+        routes = m * k
+        if routes * (e_local + 1) >= 2**31:
+            raise ValueError(f"Route sort key exceeds int32 capacity: {routes=} {e_local=}")
+
+        rows = _default_route_block_rows(routes)
+        capacity = min(routes, (routes + e_local * (rows - 1)) // rows)
+
+        local_ids = topk_idx - self.first_expert
+        is_local = (local_ids >= 0) & (local_ids < e_local)
+        # Non-local and -1 routes map to sentinel expert e_local so they sort after all local routes.
+        flat_local = torch.where(is_local.reshape(-1), local_ids.reshape(-1), e_local).to(torch.int32)
+        expert_range = torch.arange(e_local, dtype=torch.int32, device=device)
+        counts = (flat_local[None] == expert_range[:, None]).sum(-1, dtype=torch.int32)
+        route_ends = counts.cumsum(0, dtype=torch.int32)
+        block_counts = (counts + rows - 1) // rows
+        block_ends = block_counts.cumsum(0, dtype=torch.int32)
+
+        keys = flat_local * routes + torch.arange(routes, dtype=torch.int32, device=device)
+        order = keys.sort().values.remainder(routes).long()
+
+        block = torch.arange(capacity, dtype=torch.int32, device=device)
+        owners = (block[:, None] >= block_ends[None]).sum(-1, dtype=torch.int32)
+        safe_owners = owners.clamp(max=e_local - 1).long()
+        relative_block = block - (block_ends - block_counts)[safe_owners]
+        local_row = relative_block[:, None] * rows + torch.arange(rows, dtype=torch.int32, device=device)[None]
+        valid_slot = (owners[:, None] < e_local) & (local_row < counts[safe_owners, None])
+        sorted_slots = (route_ends - counts)[safe_owners, None] + local_row
+        slots = torch.where(valid_slot, order[sorted_slots.clamp(0, routes - 1).long()], -1)
+
+        # Sentinel row m absorbs padding stores so slot-0 never receives spurious writes.
+        partial = torch.zeros((m + 1, self.hidden_size), dtype=torch.float32, device=device)
+        w13_u8 = self.gate_up_proj_weight.view(torch.uint8)
+        w2_u8 = self.down_proj_weight.view(torch.uint8)
+        s13_all = self.gate_up_proj_weight.sf
+        s2_all = self.down_proj_weight.sf
+        x_u8 = x_fp8.view(torch.uint8)
+        flat_weights = topk_weights.reshape(-1)
+        block_chunk = get_route_block_chunk()
+        use_hpu_fp8 = device.type == "hpu"
+        bf16_down = use_route_blocks_bf16_down()
+
+        for start in range(0, capacity, block_chunk):
+            stop = min(start + block_chunk, capacity)
+            c_blocks = stop - start
+            c_experts = safe_owners[start:stop]
+            c_slots = slots[start:stop]
+            c_valid = c_slots >= 0
+            c_safe = c_slots.clamp(min=0)
+            c_tok = c_safe // k
+
+            # Index via uint8 view because Gaudi2 corrupts float8 tensors in index/gather ops.
+            flat_tok = c_tok.reshape(-1)
+            a_fp8 = x_u8.index_select(0, flat_tok).reshape(c_blocks, rows, self.hidden_size).view(torch.float8_e4m3fn)
+            a_scale = x_scale.index_select(0, flat_tok).reshape(c_blocks, rows, 1)
+
+            w13_g = w13_u8.index_select(0, c_experts).view(torch.float8_e4m3fn)
+            s13_g = s13_all.index_select(0, c_experts).unsqueeze(-2)
+
+            if use_hpu_fp8:
+                gate_up = torch.ops.hpu.fp8_gemm_v2(
+                    a_fp8, False, w13_g, True, None, torch.bfloat16, a_scale, s13_g, None, False
+                )
+            else:
+                gate_up = torch.bmm(
+                    a_fp8.float() * a_scale,
+                    (w13_g.float() * s13_g.transpose(-1, -2)).transpose(1, 2),
+                ).to(torch.bfloat16)
+
+            c_route_w = flat_weights.index_select(0, c_safe.reshape(-1)).reshape(c_blocks, rows)
+            c_route_w = torch.where(c_valid, c_route_w, 0.0)
+            inner = swiglu_forward(
+                gate_up.reshape(-1, gate_up.shape[-1]),
+                "bf16",
+                topk_weights=c_route_w.reshape(-1),
+                clamp_value=self.swiglu_clamp_value,
+            ).reshape(c_blocks, rows, -1)
+
+            w2_g = w2_u8.index_select(0, c_experts).view(torch.float8_e4m3fn)
+            s2_g = s2_all.index_select(0, c_experts)
+            if bf16_down:
+                w2_bf16 = (w2_g.float() * s2_g.unsqueeze(-1)).to(torch.bfloat16)
+                down_out = torch.bmm(inner, w2_bf16.transpose(1, 2))
+            else:
+                in_fp8, in_scale = fast_per_row_fp8_cast(inner.reshape(-1, inner.shape[-1]))
+                in_fp8 = in_fp8.reshape(c_blocks, rows, -1)
+                in_scale = in_scale.reshape(c_blocks, rows, 1)
+                s2_g_3d = s2_g.unsqueeze(-2)
+                if use_hpu_fp8:
+                    down_out = torch.ops.hpu.fp8_gemm_v2(
+                        in_fp8, False, w2_g, True, None, torch.bfloat16, in_scale, s2_g_3d, None, False
+                    )
+                else:
+                    down_out = torch.bmm(
+                        in_fp8.float() * in_scale,
+                        (w2_g.float() * s2_g_3d.transpose(-1, -2)).transpose(1, 2),
+                    ).to(torch.bfloat16)
+
+            dst_tok = torch.where(c_valid, c_tok, m).reshape(-1)
+            masked_out = torch.where(c_valid.unsqueeze(-1), down_out, 0.0).reshape(-1, self.hidden_size).float()
+            partial.index_add_(0, dst_tok, masked_out)
+
+        return partial[:m]
+
+    def _resolve_gather_info(
+        self, tokens: int, device: torch.device, input_metadata: InputMetadata | None
+    ) -> tuple[int, int, bool]:
+        """Return `(width, single_active_rank, other_has_tokens)` for EP8 MoE dispatch."""
+        static_width = get_moe_static_width()
+        if static_width > 0:
+            if tokens > static_width:
+                raise ValueError(f"tokens={tokens} exceeds DEEPINFER_HPU_MOE_STATIC_WIDTH={static_width}")
+            return static_width, -1, False
+        bucket_fn = _bucket if is_exact_mode() else moe_gather_bucket
+        if self.ep_size == 1:
+            return bucket_fn(max(tokens, 1)), -1, False
+        cached = getattr(input_metadata, "_hpu_moe_width_cache", None) if input_metadata is not None else None
+        cached_sa = getattr(input_metadata, "_hpu_moe_single_active", None) if input_metadata is not None else None
+        if cached is not None and cached[0] == tokens:
+            if cached_sa is not None and cached_sa[0] == tokens:
+                return cached[1], cached_sa[1], cached_sa[2]
+            return cached[1], -1, False
+        cpu_ep = getattr(PG, "cpu_ep_in_dp", None) if os.environ.get("DEEPINFER_HPU_EP_CPU_SYNC", "1") != "0" else None
+        if cpu_ep is not None and cpu_ep.size() == self.ep_size:
+            local_cpu = torch.tensor([[int(tokens)]], dtype=torch.int32, device="cpu")
+            counts_cpu = torch.empty((self.ep_size, 1), dtype=torch.int32, device="cpu")
+            dist.all_gather_into_tensor(counts_cpu, local_cpu, group=cpu_ep)
+            counts = [int(v) for v in counts_cpu.squeeze(1).tolist()]
+        else:
+            counts_t = self._all_gather(torch.tensor([tokens], dtype=torch.int32, device=device)).cpu()
+            counts = [int(v) for v in counts_t.tolist()]
+        raw_max_tok = max(counts)
+        max_tok = max(raw_max_tok, 1)
+        width = bucket_fn(max_tok)
+        single_active_rank = -1
+        other_has_tokens = False
+        if not is_exact_mode() and max_tok >= 256:
+            active_idx = counts.index(max_tok)
+            others = [c for i, c in enumerate(counts) if i != active_idx]
+            if all(c <= 1 for c in others):
+                single_active_rank = active_idx
+                other_has_tokens = any(c > 0 for c in others)
+        n_active_est = sum(1 for c in counts if c > 1) if raw_max_tok >= 256 else sum(1 for c in counts if c > 0)
+        if input_metadata is not None:
+            try:
+                input_metadata._hpu_moe_width_cache = (tokens, width)
+                input_metadata._hpu_moe_single_active = (tokens, single_active_rank, other_has_tokens)
+                input_metadata._hpu_moe_dedup_info = (tokens, raw_max_tok, n_active_est)
+            except AttributeError:
+                pass
+        return width, single_active_rank, other_has_tokens
+
+    def _resolve_gather_width(self, tokens: int, device: torch.device, input_metadata: InputMetadata | None) -> int:
+        return self._resolve_gather_info(tokens, device, input_metadata)[0]
+
+    def shared_forward(self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor | None:
+        if not self.has_shared:
+            return None
+        return self.shared_down_proj(self._activate_and_cast(self.shared_gate_up_proj(hidden_states)))
+
+    def _shared_up_impl(
+        self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._activate_and_cast(self.shared_gate_up_proj(hidden_states))
+
+    def _shared_down_impl(self, shared_mid: tuple[torch.Tensor, torch.Tensor] | torch.Tensor) -> torch.Tensor:
+        return self.shared_down_proj(shared_mid)
+
+    def _prepare_fp8_activations(
+        self,
+        data: torch.Tensor,
+        sf: torch.Tensor,
+        hidden_states_bf16: torch.Tensor,
+        tokens: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if tokens:
+            if sf.ndim == 2 and sf.shape[1] == 1:
+                return data, sf
+            return fast_per_row_fp8_cast(hidden_states_bf16)
+        return (
+            torch.empty((0, self.hidden_size), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((0, 1), dtype=torch.float32, device=device),
+        )
+
+    def _pack_moe_rows(
+        self,
+        w_src: torch.Tensor | None,
+        s_src: torch.Tensor | None,
+        i_src: torch.Tensor | None,
+        wt_src: torch.Tensor | None,
+        target_rows: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        words_cols = self.hidden_size // 4
+        if w_src is not None and w_src.size(0) > 0:
+            rows_in = w_src.size(0)
+            pad_rows = target_rows - rows_in
+            w_c = w_src.contiguous()
+            s_c = s_src.contiguous()  # type: ignore[union-attr]
+            i_c = i_src.contiguous()  # type: ignore[union-attr]
+            wt_c = wt_src.contiguous()  # type: ignore[union-attr]
+            if pad_rows > 0:
+                w_c = F.pad(w_c, (0, 0, 0, pad_rows), value=0)
+                s_c = F.pad(s_c, (0, 0, 0, pad_rows), value=1.0)
+                i_c = F.pad(i_c, (0, 0, 0, pad_rows), value=-1)
+                wt_c = F.pad(wt_c, (0, 0, 0, pad_rows), value=0.0)
+            return torch.cat((w_c, s_c.view(torch.int32), i_c, wt_c.view(torch.int32)), dim=1)
+        return torch.cat(
+            (
+                torch.zeros((target_rows, words_cols), dtype=torch.int32, device=device),
+                torch.full((target_rows, 1), 1.0, dtype=torch.float32, device=device).view(torch.int32),
+                torch.full((target_rows, self.num_topk), -1, dtype=torch.int32, device=device),
+                torch.zeros((target_rows, self.num_topk), dtype=torch.int32, device=device),
+            ),
+            dim=1,
+        )
+
+    def _run_routed_packet(
+        self,
+        packet: torch.Tensor,
+        mode: str,
+        input_metadata: InputMetadata | None,
+    ) -> torch.Tensor:
+        c0 = self.hidden_size // 4
+        c1 = c0 + 1
+        c2 = c1 + self.num_topk
+        if not self._use_n256:
+            if mode == "auto":
+                mode = "direct_batched" if packet.size(0) <= 1024 else "native_moe"
+            elif (
+                mode == "direct_batched"
+                and packet.size(0) > 1024
+                and os.environ.get("DEEPINFER_HPU_FORCE_DIRECT_BATCHED", "0") != "1"
+            ):
+                mode = "native_moe"
+        pass_packed = mode == "n256_grouped" and not is_exact_mode() and packet.size(0) <= 48
+        g_idx = packet[:, c1:c2].contiguous()
+        g_wt = packet[:, c2:].contiguous().view(torch.float32)
+        if not is_exact_mode() and self.ep_size > 1:
+            expert_lb = eplb.current()
+            if expert_lb is not None and expert_lb.has_rearrangement:
+                local_ids = g_idx - self.first_expert
+                in_range = (local_ids >= 0) & (local_ids < self.num_local_physical_experts)
+                er = torch.arange(self.num_local_physical_experts, dtype=torch.int32, device=g_idx.device)
+                flat_l = torch.where(in_range, local_ids, self.num_local_physical_experts).reshape(-1)
+                hit_counts = (flat_l.unsqueeze(0) == er.unsqueeze(1)).sum(dim=-1, dtype=torch.int32)
+                expert_lb.layer(self.eplb_global_layer_idx).expert_count.add_(hit_counts)
+        if mode == "n256_grouped":
+            moe_tier = int(getattr(input_metadata, "_hpu_moe_tier", 1))
+            if pass_packed:
+                g_fp8 = None
+                g_scale = None
+            else:
+                g_fp8 = packet[:, :c0].contiguous().view(torch.uint8).view(torch.float8_e4m3fn)
+                g_scale = packet[:, c0:c1].contiguous().view(torch.float32)
+            return routed_experts_n256_grouped_fp8(
+                g_fp8,
+                g_scale,
+                g_idx,
+                g_wt,
+                self.first_expert,
+                self.num_local_physical_experts,
+                self.n256_q13,
+                self.n256_q2,
+                self.n256_s13,
+                self.n256_s2,
+                None,
+                self.n256_ch13,
+                self.n256_ch2,
+                moe_tier=moe_tier,
+                out_dtype=torch.bfloat16,
+                packed_packet=packet if pass_packed else None,
+            )
+        g_fp8 = packet[:, :c0].contiguous().view(torch.uint8).view(torch.float8_e4m3fn)
+        g_scale = packet[:, c0:c1].contiguous().view(torch.float32)
+        if mode == "direct_batched":
+            return self.routed_experts_direct_batched(g_fp8, g_scale, g_idx, g_wt)
+        if mode == "native_moe":
+            return self.routed_experts_native_moe(g_fp8, g_scale, g_idx, g_wt)
+        if mode == "route_blocks":
+            return self.routed_experts_route_blocks(g_fp8, g_scale, g_idx, g_wt)
+        raise ValueError(f"Unsupported HPU MoE mode: {mode!r}")
+
+    def forward_native_pre_ag(
+        self,
+        hidden_states: tuple[torch.Tensor, torch.Tensor],
+        hidden_states_bf16: torch.Tensor,
+        input_metadata: InputMetadata,
+        *,
+        compute_shared: bool = True,
+    ) -> tuple[torch.Tensor, int, int, torch.Tensor | None]:
+        """Single-graph pre-AllGather gate, quantize, pack and shared-expert path for EP>1 native replay."""
+        data, sf = hidden_states
+        tokens = hidden_states_bf16.size(0)
+        device = self.n256_q13.device if self._use_n256 else self.gate_up_proj_weight.device
+        if tokens:
+            topk_idx, topk_weights = self.gate_forward(hidden_states_bf16, input_metadata)
+        else:
+            topk_idx = torch.empty((0, self.num_topk), dtype=torch.int32, device=device)
+            topk_weights = torch.empty((0, self.num_topk), dtype=torch.float32, device=device)
+        x_fp8, x_scale = self._prepare_fp8_activations(data, sf, hidden_states_bf16, tokens, device)
+        width = self._resolve_gather_width(tokens, device, input_metadata)
+        words_cols = self.hidden_size // 4
+        total_cols = words_cols + 1 + 2 * self.num_topk
+        words = (
+            x_fp8.view(torch.uint8).view(torch.int32)
+            if tokens
+            else torch.empty((0, words_cols), dtype=torch.int32, device=device)
+        )
+        packed_local = (
+            self._pack_moe_rows(words, x_scale, topk_idx, topk_weights, width, device)
+            if tokens
+            else self._pack_moe_rows(None, None, None, None, width, device)
+        )
+        shared = self.shared_forward(hidden_states) if (compute_shared and tokens) else None
+        return packed_local, width, total_cols, shared
+
+    def forward_native_routed(
+        self,
+        gathered_packed: torch.Tensor,
+        input_metadata: InputMetadata,
+    ) -> torch.Tensor:
+        """Single-graph routed expert path after EP8 AllGather in native replay."""
+        mode = get_moe_mode()
+        if mode == "auto":
+            mode = "n256_grouped" if self._use_n256 else "direct_batched"
+        elif mode == "n256_grouped" and not self._use_n256:
+            raise RuntimeError("DEEPINFER_HPU_MOE_MODE=n256_grouped requires DEEPINFER_HPU_EXPERT_N256=1")
+        out = self._run_routed_packet(gathered_packed, mode, input_metadata)
+        self._finish_eplb_decode_step(input_metadata)
+        return out
+
+    def _finish_eplb_decode_step(self, input_metadata: InputMetadata | None) -> None:
+        if (
+            not is_exact_mode()
+            and input_metadata is not None
+            and not input_metadata.is_prompt
+            and getattr(input_metadata, "_hpu_zigzag_ctx", None) is None
+        ):
+            expert_lb = eplb.current()
+            if (
+                expert_lb is not None
+                and expert_lb.has_rearrangement
+                and self.is_last_moe_layer
+            ):
+                expert_lb.update_step(False)
+
+    def _sync_ep_max_tokens(self, tokens: int, device: torch.device) -> tuple[int, int]:
+        """Return ``(max_tokens, num_active_ranks)`` across the EP group."""
+        if self.ep_size <= 1:
+            return tokens, 1 if tokens > 0 else 0
+        cpu_ep = getattr(PG, "cpu_ep_in_dp", None) if os.environ.get("DEEPINFER_HPU_EP_CPU_SYNC", "1") != "0" else None
+        if cpu_ep is not None and cpu_ep.size() == self.ep_size:
+            local_cpu = torch.tensor([int(tokens)], dtype=torch.int32, device="cpu")
+            gathered = torch.empty((self.ep_size,), dtype=torch.int32, device="cpu")
+            dist.all_gather_into_tensor(gathered, local_cpu, group=cpu_ep)
+        else:
+            local_dev = torch.tensor([int(tokens)], dtype=torch.int32, device=device)
+            gathered_dev = torch.empty((self.ep_size,), dtype=torch.int32, device=device)
+            dist.all_gather_into_tensor(gathered_dev, local_dev, group=self.ep_group)
+            gathered = gathered_dev.cpu()
+        return int(gathered.max().item()), int((gathered > 0).sum().item())
+
+    def _forward_prefill_dedup_a2a(
+        self,
+        hidden_states: tuple[torch.Tensor, torch.Tensor],
+        hidden_states_bf16: torch.Tensor,
+        words: torch.Tensor,
+        x_scale: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        max_tokens: int,
+        mode: str,
+        input_metadata: InputMetadata,
+    ) -> torch.Tensor:
+        tokens = hidden_states_bf16.size(0)
+        device = hidden_states_bf16.device
+        data_in, sf_in = hidden_states
+        use_prescaled_shared = tokens > 0 and sf_in.ndim == 2 and sf_in.shape[1] == 1
+        chunk_size = max(256, _env_int("DEEPINFER_HPU_PREFILL_A2A_CHUNK", 4096))
+        num_chunks = (max_tokens + chunk_size - 1) // chunk_size
+        ws = _get_prefill_dedup_workspace(self.ep_size, chunk_size, self.hidden_size, self.num_topk, device)
+        cpu_ep = getattr(PG, "cpu_ep_in_dp", None) if os.environ.get("DEEPINFER_HPU_EP_CPU_SYNC", "1") != "0" else None
+        rank_ids = torch.arange(self.ep_size, dtype=torch.int32, device=device)
+        sentinel_row = self.ep_size * chunk_size
+        comp_s = torch.hpu.current_stream()
+        comm_s = comp_s if os.environ.get("DEEPINFER_HPU_PREFILL_A2A_SINGLE_STREAM", "0") == "1" else ws.comm_stream
+
+        recv_buf_max = self.ep_size * chunk_size + 1
+        if ws.recv_buf[0].size(0) < recv_buf_max:
+            ws.recv_buf = [
+                torch.empty((recv_buf_max, ws.total_cols), dtype=torch.int32, device=device) for _ in range(2)
+            ]
+
+        def _prep_chunk(chunk_idx: int) -> dict[str, Any]:
+            start = chunk_idx * chunk_size
+            valid_len = max(0, min(chunk_size, tokens - start))
+            if valid_len == 0:
+                return {
+                    "start": start,
+                    "valid_len": 0,
+                    "send_counts_dev": torch.zeros((self.ep_size,), dtype=torch.int32, device=device),
+                    "base_rows": None,
+                    "send_tok_idx": None,
+                    "inv_return_2d": None,
+                }
+            end = start + valid_len
+            idx_c = topk_idx[start:end]
+            wt_c = topk_weights[start:end]
+            base_rows = self._pack_moe_rows(words[start:end], x_scale[start:end], idx_c, wt_c, valid_len, device)
+            dst_ranks = torch.where(
+                idx_c >= 0,
+                torch.div(idx_c, self.num_local_physical_experts, rounding_mode="floor"),
+                self.ep_size,
+            )
+            rank_hit = (dst_ranks.unsqueeze(0) == rank_ids[:, None, None]).any(dim=-1)
+            send_counts_dev = rank_hit.sum(dim=-1, dtype=torch.int32)
+            tok_ar = torch.arange(valid_len, dtype=torch.int32, device=device).unsqueeze(0).expand(self.ep_size, valid_len)
+            sentinel = self.ep_size * (valid_len + 1)
+            sort_keys = torch.where(rank_hit, rank_ids[:, None] * (valid_len + 1) + tok_ar, sentinel).reshape(-1)
+            sorted_vals, sorted_pos = sort_keys.sort()
+            valid_send = sorted_vals < sentinel
+            send_tok_idx = sorted_pos.remainder(valid_len).long()
+            slot_ar = torch.arange(self.ep_size * valid_len, dtype=torch.int32, device=device)
+            inv_return = torch.full((self.ep_size * valid_len,), sentinel_row, dtype=torch.int32, device=device)
+            inv_return.scatter_(0, sorted_pos.long(), torch.where(valid_send, slot_ar, sentinel_row))
+            inv_return_2d = inv_return.reshape(self.ep_size, valid_len).transpose(0, 1).contiguous()
+            return {
+                "start": start,
+                "valid_len": valid_len,
+                "send_counts_dev": send_counts_dev,
+                "base_rows": base_rows,
+                "send_tok_idx": send_tok_idx,
+                "inv_return_2d": inv_return_2d,
+            }
+
+        def _launch_dispatch(prep: dict[str, Any], slot: int) -> None:
+            send_counts_cpu = prep["send_counts_dev"].cpu().unsqueeze(0)
+            if cpu_ep is not None and cpu_ep.size() == self.ep_size:
+                all_counts = torch.empty((self.ep_size, self.ep_size), dtype=torch.int32, device="cpu")
+                dist.all_gather_into_tensor(all_counts, send_counts_cpu, group=cpu_ep)
+            else:
+                all_dev = torch.empty((self.ep_size, self.ep_size), dtype=torch.int32, device=device)
+                dist.all_gather_into_tensor(all_dev, prep["send_counts_dev"].unsqueeze(0), group=self.ep_group)
+                all_counts = all_dev.cpu()
+            send_counts_list = all_counts[self.ep_rank].tolist()
+            recv_counts_list = all_counts[:, self.ep_rank].tolist()
+            total_send = sum(send_counts_list)
+            total_recv = sum(recv_counts_list)
+
+            # Avoid 0-numel HCCL tensors (output_address is null) via a +1 local self-loop dummy row.
+            self_pad = 1 if (total_send == 0 or total_recv == 0) else 0
+            send_eff = list(send_counts_list)
+            recv_eff = list(recv_counts_list)
+            prefix_send = sum(send_counts_list[: self.ep_rank])
+            if self_pad:
+                send_eff[self.ep_rank] += 1
+                recv_eff[self.ep_rank] += 1
+                inv_2d = prep["inv_return_2d"]
+                if inv_2d is not None:
+                    is_hit = inv_2d < sentinel_row
+                    prep["inv_return_2d"] = torch.where(is_hit & (inv_2d >= prefix_send), inv_2d + 1, inv_2d)
+
+            prep["send_counts_list"] = send_eff
+            prep["recv_counts_list"] = recv_eff
+            prep["total_send"] = total_send + self_pad
+            prep["total_recv"] = total_recv + self_pad
+
+            with torch.hpu.stream(comm_s):
+                comm_s.wait_event(ws.ev_prep_done[slot])
+                if total_send > 0:
+                    send_pkt = prep["base_rows"].index_select(0, prep["send_tok_idx"][:total_send])
+                    if self_pad:
+                        send_pkt = torch.cat([send_pkt[:prefix_send], ws.dummy_pkt, send_pkt[prefix_send:]], dim=0)
+                else:
+                    send_pkt = ws.dummy_pkt
+                prep["send_pkt"] = send_pkt
+                recv_view = ws.recv_buf[slot][: total_recv + self_pad].view(torch.bfloat16)
+                dist.all_to_all_single(
+                    recv_view,
+                    send_pkt.view(torch.bfloat16),
+                    output_split_sizes=recv_eff,
+                    input_split_sizes=send_eff,
+                    group=self.ep_group,
+                )
+                ws.ev_disp_done[slot].record(comm_s)
+
+        def _finalize_chunk(prep: dict[str, Any], shared_c: torch.Tensor | None, slot: int) -> torch.Tensor | None:
+            comp_s.wait_event(ws.ev_comb_done[slot])
+            prep.pop("y_recv", None)
+            prep.pop("send_pkt", None)
+            prep.pop("base_rows", None)
+            valid_len = prep["valid_len"]
+            if valid_len == 0:
+                return None
+            inv_2d = prep["inv_return_2d"]
+            gathered = (
+                ws.return_buf[slot]
+                .index_select(0, inv_2d.reshape(-1).long())
+                .reshape(valid_len, self.ep_size, self.hidden_size)
+            )
+            routed_sum = gathered.float().sum(dim=1)
+            if shared_c is not None:
+                return (routed_sum + shared_c.float()).to(torch.bfloat16)
+            return routed_sum.to(torch.bfloat16)
+
+        prep_slots: list[dict[str, Any] | None] = [None, None]
+        outputs: list[torch.Tensor] = []
+
+        # Prologue: prepare chunk 0 and launch Dispatch(0) on comm_s.
+        prep_slots[0] = _prep_chunk(0)
+        ws.ev_prep_done[0].record(comp_s)
+        _launch_dispatch(prep_slots[0], 0)
+
+        prev_shared: torch.Tensor | None = None
+        meta_prev: dict[str, Any] | None = None
+        for i in range(num_chunks):
+            cur = i & 1
+            nxt = cur ^ 1
+            meta_cur = prep_slots[cur]
+            assert meta_cur is not None
+
+            # 1. While comm_s dispatches chunk i, comp_s runs shared(i) and preps chunk i+1.
+            start = meta_cur["start"]
+            vlen = meta_cur["valid_len"]
+            if vlen > 0:
+                if use_prescaled_shared:
+                    shared_in: Any = (
+                        words[start : start + vlen].contiguous().view(torch.uint8).view(torch.float8_e4m3fn),
+                        x_scale[start : start + vlen].contiguous(),
+                    )
+                else:
+                    shared_in = hidden_states_bf16[start : start + vlen].contiguous()
+                shared_cur = self.shared_forward(shared_in)
+            else:
+                shared_cur = None
+
+            if i + 1 < num_chunks:
+                prep_slots[nxt] = _prep_chunk(i + 1)
+                ws.ev_prep_done[nxt].record(comp_s)
+                _launch_dispatch(prep_slots[nxt], nxt)
+
+            # 2. Wait for Dispatch(i), run local N256 MoE on recv_buf[cur] (bucketed to cut Synapse recompiles).
+            comp_s.wait_event(ws.ev_disp_done[cur])
+            meta_cur.pop("send_pkt", None)
+            total_recv = meta_cur["total_recv"]
+            if total_recv > 0:
+                if total_recv > 768:
+                    recv_bucket = max(256, _env_int("DEEPINFER_HPU_PREFILL_RECV_BUCKET", 2048))
+                    padded_recv = min(recv_buf_max - 1, ((total_recv + recv_bucket - 1) // recv_bucket) * recv_bucket)
+                    if padded_recv > total_recv:
+                        c1 = self.hidden_size // 4 + 1
+                        c2 = c1 + self.num_topk
+                        ws.recv_buf[cur][total_recv:padded_recv, c1:c2] = -1
+                        ws.recv_buf[cur][total_recv:padded_recv, c2:] = 0
+                    y_pad = self._run_routed_packet(ws.recv_buf[cur][:padded_recv], mode, input_metadata)
+                    y_recv = y_pad[:total_recv].contiguous() if padded_recv > total_recv else y_pad
+                else:
+                    y_recv = self._run_routed_packet(ws.recv_buf[cur][:total_recv], mode, input_metadata)
+            else:
+                y_recv = ws.empty_out
+            meta_cur["y_recv"] = y_recv
+            ws.ev_moe_done[cur].record(comp_s)
+
+            # 3. Launch Combine(i) on comm_s overlapping with Finalize(i-1) and next MoE.
+            with torch.hpu.stream(comm_s):
+                comm_s.wait_event(ws.ev_moe_done[cur])
+                dist.all_to_all_single(
+                    ws.return_buf[cur][: meta_cur["total_send"]],
+                    y_recv,
+                    output_split_sizes=meta_cur["send_counts_list"],
+                    input_split_sizes=meta_cur["recv_counts_list"],
+                    group=self.ep_group,
+                )
+                ws.ev_comb_done[cur].record(comm_s)
+
+            # 4. Reduce previous chunk (i - 1) on comp_s before nxt return_buf is reused by Combine(i+1).
+            if i > 0:
+                assert meta_prev is not None
+                chunk_out = _finalize_chunk(meta_prev, prev_shared, nxt)
+                if chunk_out is not None:
+                    outputs.append(chunk_out)
+            meta_prev = meta_cur
+            prev_shared = shared_cur
+
+        # Epilogue: finalize last chunk.
+        last = (num_chunks - 1) & 1
+        assert meta_prev is not None
+        chunk_out = _finalize_chunk(meta_prev, prev_shared, last)
+        if chunk_out is not None:
+            outputs.append(chunk_out)
+
+        if not tokens:
+            return torch.empty((0, self.hidden_size), dtype=torch.bfloat16, device=device)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
+    def forward(
+        self,
+        hidden_states: tuple[torch.Tensor, torch.Tensor],
+        hidden_states_bf16: torch.Tensor,
+        input_metadata: InputMetadata,
+        *,
+        defer_post_rs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        data, sf = hidden_states
+        tokens = hidden_states_bf16.size(0)
+        device = self.n256_q13.device if self._use_n256 else self.gate_up_proj_weight.device
+        if tokens:
+            topk_idx, topk_weights = self.gate_forward(hidden_states_bf16, input_metadata)
+        else:
+            topk_idx = torch.empty((0, self.num_topk), dtype=torch.int32, device=device)
+            topk_weights = torch.empty((0, self.num_topk), dtype=torch.float32, device=device)
+
+        mode = get_moe_mode()
+        use_native_hooks = False
+        shared: torch.Tensor | None = None
+        shared_computed = False
+        already_reduced = False
+        if mode == "exact":
+            counts = self._all_gather(torch.tensor([tokens], dtype=torch.int32, device=device)).cpu()
+            width = _bucket(max(int(counts.max()), 1))
+            # The activation bytes travel as int32 words.
+            words = data.view(torch.uint8).view(torch.int32) if tokens else torch.empty((0, self.hidden_size // 4), dtype=torch.int32, device=device)
+            gathered = self._all_gather(self._pad(words.contiguous(), width))
+            gathered_sf = self._all_gather(self._pad(sf.contiguous() if tokens else torch.empty((0, self.hidden_size // BLOCK), device=device), width, 1))
+            gathered_idx = self._all_gather(self._pad(topk_idx, width, -1))
+            gathered_weights = self._all_gather(self._pad(topk_weights, width))
+
+            gathered_data = gathered.view(torch.uint8).view(torch.float8_e4m3fn)
+            partial = self.routed_experts_forward(gathered_data, gathered_sf, gathered_idx, gathered_weights)
+        else:
+            if mode == "auto":
+                mode = "n256_grouped" if self._use_n256 else "direct_batched"
+            elif mode == "n256_grouped" and not self._use_n256:
+                raise RuntimeError("DEEPINFER_HPU_MOE_MODE=n256_grouped requires DEEPINFER_HPU_EXPERT_N256=1")
+
+            x_fp8, x_scale = self._prepare_fp8_activations(data, sf, hidden_states_bf16, tokens, device)
+            words_cols = self.hidden_size // 4
+            total_cols = words_cols + 1 + 2 * self.num_topk
+            words = x_fp8.view(torch.uint8).view(torch.int32) if tokens else torch.empty((0, words_cols), dtype=torch.int32, device=device)
+
+            width, single_active_rank, other_has_tokens = self._resolve_gather_info(tokens, device, input_metadata)
+            dedup_info = getattr(input_metadata, "_hpu_moe_dedup_info", None) if input_metadata is not None else None
+            if dedup_info is not None and dedup_info[0] == tokens:
+                max_tok_agreed, n_active_agreed = int(dedup_info[1]), int(dedup_info[2])
+            else:
+                max_tok_agreed = width
+                n_active_agreed = 1 if single_active_rank >= 0 else self.ep_size
+
+            if (
+                os.environ.get("DEEPINFER_HPU_PREFILL_DEDUP_A2A", "0") == "1"
+                and self.ep_size > 1
+                and mode == "n256_grouped"
+                and self._use_n256
+                and not is_exact_mode()
+                and not torch.compiler.is_compiling()
+                and max_tok_agreed >= max(1, _env_int("DEEPINFER_HPU_PREFILL_A2A_MIN_TOKENS", 1024))
+                and (
+                    (n_active_agreed > 1 and single_active_rank < 0)
+                    or os.environ.get("DEEPINFER_HPU_PREFILL_DEDUP_SINGLE", "0") == "1"
+                )
+            ):
+                return self._forward_prefill_dedup_a2a(
+                    hidden_states,
+                    hidden_states_bf16,
+                    words,
+                    x_scale,
+                    topk_idx,
+                    topk_weights,
+                    max_tok_agreed,
+                    mode,
+                    input_metadata,
+                )
+
+            if self.ep_size > 1 and single_active_rank >= 0:
+                # Single-request / single-active-rank prefill fast path: broadcast [width] instead of
+                # all-gathering [8 * width] (8x less MoE compute & HBM, avoiding 64K-row OOM).
+                is_active = self.ep_rank == single_active_rank
+                global_src = dist.get_global_rank(self.ep_group, single_active_rank)
+                pkt = (
+                    self._pack_moe_rows(words, x_scale, topk_idx, topk_weights, width, device)
+                    if is_active
+                    else torch.empty((width, total_cols), dtype=torch.int32, device=device)
+                )
+                pkt = _ep8_broadcast(pkt.contiguous(), global_src, self.ep_group)
+                if not is_exact_mode() and tokens:
+                    shared = self.shared_forward(hidden_states)
+                    shared_computed = True
+                partial = self._run_routed_packet(pkt, mode, input_metadata)
+                reduced = _ep8_reduce(partial.clone(), global_src, self.ep_group)
+                if other_has_tokens:
+                    tail_local = (
+                        self._pack_moe_rows(words[:1], x_scale[:1], topk_idx[:1], topk_weights[:1], 1, device)
+                        if (not is_active and tokens > 0)
+                        else self._pack_moe_rows(None, None, None, None, 1, device)
+                    )
+                    tail_gathered = _ep8_tail_all_gather(tail_local, self.ep_size, self.ep_group)
+                    tail_partial = self._run_routed_packet(tail_gathered, mode, input_metadata)
+                    tail_combined = _ep8_tail_reduce_scatter(tail_partial, self.ep_group)
+                    combined = reduced if is_active else tail_combined
+                else:
+                    combined = (
+                        reduced
+                        if is_active
+                        else torch.zeros((tokens, self.hidden_size), dtype=partial.dtype, device=device)
+                    )
+                already_reduced = True
+            elif self.ep_size > 1:
+                use_native_hooks = not is_exact_mode() and bool(getattr(input_metadata, "_hpu_native_replay", False))
+                packed_local = (
+                    self._pack_moe_rows(words, x_scale, topk_idx, topk_weights, width, device)
+                    if tokens
+                    else self._pack_moe_rows(None, None, None, None, width, device)
+                )
+                if use_native_hooks:
+                    overlap_shared = (
+                        self.has_shared
+                        and bool(tokens)
+                        and os.environ.get("DEEPINFER_HPU_NATIVE_OVERLAP_SHARED", "1") != "0"
+                    )
+                    if overlap_shared:
+                        from deepinfer.worker.hpu_native_replay_runner import (
+                            native_replay_begin_ag,
+                            native_replay_begin_rs,
+                            native_replay_end_ag,
+                            native_replay_end_rs,
+                        )
+
+                        gathered_packed, ag_tok = native_replay_begin_ag(
+                            self.layer_idx,
+                            packed_local,
+                            self.ep_group,
+                            width,
+                            total_cols,
+                            hidden_states,
+                            hidden_states_bf16,
+                        )
+                        shared_mid = self._shared_up_impl(hidden_states)
+                        gathered_packed = native_replay_end_ag(ag_tok, gathered_packed, shared_mid)
+                        partial = self._run_routed_packet(gathered_packed, mode, input_metadata)
+                        combined, rs_tok = native_replay_begin_rs(
+                            self.layer_idx,
+                            partial,
+                            self.ep_group,
+                            width,
+                            self.hidden_size,
+                            shared_mid,
+                            hidden_states_bf16,
+                        )
+                        shared = self._shared_down_impl(shared_mid)
+                        combined = native_replay_end_rs(rs_tok, combined, shared)
+                        shared_computed = True
+                        already_reduced = True
+                    else:
+                        from deepinfer.worker.hpu_native_replay_runner import native_replay_all_gather
+
+                        if tokens:
+                            shared = self.shared_forward(hidden_states)
+                            shared_computed = True
+                        gathered_packed = native_replay_all_gather(
+                            self.layer_idx,
+                            packed_local,
+                            self.ep_group,
+                            width,
+                            total_cols,
+                            shared,
+                            hidden_states_bf16,
+                        )
+                        partial = self._run_routed_packet(gathered_packed, mode, input_metadata)
+                elif torch.compiler.is_compiling() and os.environ.get("DEEPINFER_HPU_FUNC_COLLECTIVES", "1") == "1":
+                    from torch.distributed import _functional_collectives as fcol
+
+                    ag_handle = fcol.all_gather_tensor(packed_local.contiguous(), gather_dim=0, group=self.ep_group)
+                    if not is_exact_mode() and tokens:
+                        shared = self.shared_forward(hidden_states)
+                        shared_computed = True
+                    gathered_packed = fcol.wait_tensor(ag_handle)
+                    partial = self._run_routed_packet(gathered_packed, mode, input_metadata)
+                else:
+                    col_chunk = _env_int("DEEPINFER_HPU_PREFILL_COLLECTIVE_CHUNK", 4096)
+                    in_zigzag = getattr(input_metadata, "_hpu_zigzag_ctx", None) is not None
+                    step_chunk = max(1, col_chunk // self.ep_size) if (in_zigzag and col_chunk > 0) else col_chunk
+                    if (
+                        not is_exact_mode()
+                        and step_chunk > 0
+                        and width > step_chunk
+                        and not torch.compiler.is_compiling()
+                    ):
+                        if tokens:
+                            shared = self.shared_forward(hidden_states)
+                            shared_computed = True
+                        max_eval_rows = max(self.ep_size * step_chunk, _env_int("DEEPINFER_HPU_PREFILL_MOE_EVAL_MAX_ROWS", 65536))
+                        eval_chunk = max(step_chunk, ((max_eval_rows // self.ep_size) // step_chunk) * step_chunk)
+                        p_cols = packed_local.size(1)
+                        combined_parts: list[torch.Tensor] = []
+                        for e0 in range(0, width, eval_chunk):
+                            e1 = min(e0 + eval_chunk, width)
+                            e_len = e1 - e0
+                            gathered_3d = torch.empty(
+                                (self.ep_size, e_len, p_cols),
+                                dtype=packed_local.dtype,
+                                device=packed_local.device,
+                            )
+                            for c0 in range(0, e_len, step_chunk):
+                                c1 = min(c0 + step_chunk, e_len)
+                                c_len = c1 - c0
+                                sub_local = packed_local[e0 + c0 : e0 + c1].contiguous()
+                                sub_gathered = torch.empty(
+                                    (self.ep_size * c_len, p_cols),
+                                    dtype=packed_local.dtype,
+                                    device=packed_local.device,
+                                )
+                                dist.all_gather_into_tensor(sub_gathered, sub_local, group=self.ep_group)
+                                gathered_3d[:, c0:c1] = sub_gathered.view(self.ep_size, c_len, p_cols)
+                            full_partial = self._run_routed_packet(
+                                gathered_3d.reshape(self.ep_size * e_len, p_cols),
+                                mode,
+                                input_metadata,
+                            )
+                            del gathered_3d
+                            partial_3d = full_partial.view(self.ep_size, e_len, self.hidden_size)
+                            for c0 in range(0, e_len, step_chunk):
+                                c1 = min(c0 + step_chunk, e_len)
+                                c_len = c1 - c0
+                                sub_partial = partial_3d[:, c0:c1].contiguous().view(
+                                    self.ep_size * c_len, self.hidden_size
+                                )
+                                sub_combined = torch.empty(
+                                    (c_len, self.hidden_size),
+                                    dtype=full_partial.dtype,
+                                    device=full_partial.device,
+                                )
+                                dist.reduce_scatter_tensor(
+                                    sub_combined, sub_partial, op=dist.ReduceOp.SUM, group=self.ep_group
+                                )
+                                combined_parts.append(sub_combined)
+                            del full_partial, partial_3d
+                        combined = torch.cat(combined_parts, dim=0)
+                        already_reduced = True
+                    else:
+                        gathered_packed = torch.empty(
+                            (self.ep_size * packed_local.size(0), packed_local.size(1)),
+                            dtype=packed_local.dtype,
+                            device=packed_local.device,
+                        )
+                        use_async_ag = (not is_exact_mode()) and (
+                            (not in_zigzag and width < 2048)
+                            or os.environ.get("DEEPINFER_HPU_PREFILL_ASYNC_AG", "0") == "1"
+                        )
+                        if use_async_ag:
+                            ag_work = dist.all_gather_into_tensor(
+                                gathered_packed,
+                                packed_local.contiguous(),
+                                group=self.ep_group,
+                                async_op=True,
+                            )
+                            if tokens:
+                                shared = self.shared_forward(hidden_states)
+                                shared_computed = True
+                            if ag_work is not None:
+                                ag_work.wait()
+                        else:
+                            dist.all_gather_into_tensor(
+                                gathered_packed,
+                                packed_local.contiguous(),
+                                group=self.ep_group,
+                            )
+                            if not is_exact_mode() and tokens:
+                                shared = self.shared_forward(hidden_states)
+                                shared_computed = True
+                        partial = self._run_routed_packet(gathered_packed, mode, input_metadata)
+            else:
+                gathered = self._pad(words.contiguous(), width)
+                gathered_scale = self._pad(x_scale.contiguous(), width, 1)
+                gathered_idx = self._pad(topk_idx, width, -1)
+                gathered_weights = self._pad(topk_weights, width)
+                gathered_fp8 = gathered.view(torch.uint8).view(torch.float8_e4m3fn)
+                if mode == "n256_grouped":
+                    moe_tier = int(getattr(input_metadata, "_hpu_moe_tier", 1))
+                    partial = routed_experts_n256_grouped_fp8(
+                        gathered_fp8,
+                        gathered_scale,
+                        gathered_idx,
+                        gathered_weights,
+                        self.first_expert,
+                        self.num_local_physical_experts,
+                        self.n256_q13,
+                        self.n256_q2,
+                        self.n256_s13,
+                        self.n256_s2,
+                        None,
+                        self.n256_ch13,
+                        self.n256_ch2,
+                        moe_tier=moe_tier,
+                        out_dtype=torch.bfloat16,
+                    )
+                elif mode == "direct_batched":
+                    if gathered_fp8.size(0) > 1024 and os.environ.get("DEEPINFER_HPU_FORCE_DIRECT_BATCHED", "0") != "1":
+                        partial = self.routed_experts_native_moe(gathered_fp8, gathered_scale, gathered_idx, gathered_weights)
+                    else:
+                        partial = self.routed_experts_direct_batched(gathered_fp8, gathered_scale, gathered_idx, gathered_weights)
+                elif mode == "native_moe":
+                    partial = self.routed_experts_native_moe(gathered_fp8, gathered_scale, gathered_idx, gathered_weights)
+                elif mode == "route_blocks":
+                    partial = self.routed_experts_route_blocks(gathered_fp8, gathered_scale, gathered_idx, gathered_weights)
+                else:
+                    raise ValueError(f"Unsupported HPU MoE mode: {mode!r}")
+
+        if not already_reduced:
+            if self.ep_size > 1:
+                if use_native_hooks:
+                    from deepinfer.worker.hpu_native_replay_runner import native_replay_reduce_scatter
+
+                    combined = native_replay_reduce_scatter(
+                        self.layer_idx,
+                        partial,
+                        self.ep_group,
+                        width,
+                        self.hidden_size,
+                        shared,
+                        hidden_states_bf16,
+                    )
+                elif torch.compiler.is_compiling() and os.environ.get("DEEPINFER_HPU_FUNC_COLLECTIVES", "1") == "1":
+                    from torch.distributed import _functional_collectives as fcol
+
+                    combined = fcol.wait_tensor(fcol.reduce_scatter_tensor(partial, "sum", scatter_dim=0, group=self.ep_group))
+                else:
+                    combined = torch.empty((width, self.hidden_size), dtype=partial.dtype, device=device)
+                    dist.reduce_scatter_tensor(combined, partial, op=dist.ReduceOp.SUM, group=self.ep_group)
+            else:
+                combined = partial
+        if not tokens:
+            self._finish_eplb_decode_step(input_metadata)
+            return torch.empty((0, self.hidden_size), dtype=torch.bfloat16, device=device)
+        self._finish_eplb_decode_step(input_metadata)
+        if defer_post_rs and not is_exact_mode() and use_native_hooks and not already_reduced and self.ep_size > 1 and shared is not None:
+            # Defer slice + residual add until the start of the next compiled segment so reduce_scatter
+            # sits cleanly at the segment boundary with zero trailing FX subgraph.
+            return combined, shared
+        combined = combined[:tokens]
+        if not shared_computed:
+            shared = self.shared_forward(hidden_states)
+        if shared is not None:
+            combined = (combined.float() + shared.float()).to(torch.bfloat16) if combined.dtype != torch.float32 else (combined + shared.float())
+        return combined if combined.dtype == torch.bfloat16 else combined.to(torch.bfloat16)

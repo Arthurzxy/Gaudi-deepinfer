@@ -1,0 +1,1215 @@
+"""N256-packed MXFP4 routed-expert conversion, device route packing, and grouped FP8 execution.
+
+Weight packing follows ``upstream/1Cat-vLLM-Gaudi`` (``deepseek_v41_weights.py``,
+``deepseek_v41_fp8.py``, ``deepseek_v41_expert_n256.py``) with ``compact_scales=False``,
+producing contiguous ``(q, s, channel)`` tensors satisfying ``hpu_dsv41_grouped_n256_pt2.cpp``.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from deepinfer.hpu_ops.config import is_exact_mode
+from deepinfer.hpu_ops.quant import fast_per_row_fp8_cast
+from deepinfer.hpu_ops.tpc_kernels import get_custom_op, has_custom_op
+
+ROW_BLOCK = 128
+K_BLOCK = 128
+SCALE_GROUP = 32
+MAX_GROUP_CHUNKS = 384
+
+_MXFP4_FP8_E4M3_BITS = (
+    0x00,
+    0x30,
+    0x38,
+    0x3C,
+    0x40,
+    0x44,
+    0x48,
+    0x4C,
+    0x80,
+    0xB0,
+    0xB8,
+    0xBC,
+    0xC0,
+    0xC4,
+    0xC8,
+    0xCC,
+)
+_CHANNEL_MAX_OFFSETS = np.array([-32000, -8, -7, -7, -6, -6, -5, -5], dtype=np.int16)
+_LUT_CACHE: dict[tuple[str, int], torch.Tensor] = {}
+
+
+def mxfp4_bf16_lut(device: torch.device | str) -> torch.Tensor:
+    """Return the 128-entry BF16 tensor carrying the MXFP4->E4M3 lookup bytes, cached per device."""
+    dev = torch.device(device)
+    key = (dev.type, 0 if dev.index is None else int(dev.index))
+    cached = _LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    values = torch.tensor(_MXFP4_FP8_E4M3_BITS * 16, dtype=torch.uint8)
+    lut = values.view(torch.bfloat16).to(dev)
+    if not torch.compiler.is_compiling():
+        _LUT_CACHE[key] = lut
+    return lut
+
+
+def _channel_exponents_np(
+    raw_g: np.ndarray,
+    codes: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-row exponents and scale deltas from grouped uint8 HF nibbles ``[N, G, 16]``."""
+    max_mag = np.maximum((raw_g & 7).max(-1), ((raw_g >> 4) & 7).max(-1))
+    nonzero = max_mag != 0
+    if not ((codes[nonzero] >= 2) & (codes[nonzero] <= 254)).all():
+        raise ValueError("N256 FP8 preparation requires finite normal E8M0 source encodings (2..254)")
+    exponent = (codes - 127 + _CHANNEL_MAX_OFFSETS[max_mag]).max(-1)
+    exponent[np.all(~nonzero, axis=-1)] = 0
+    if not ((exponent >= -126) & (exponent <= 127)).all():
+        raise ValueError("N256 FP8 channel scale exceeds normal BF16 power-of-two storage")
+    delta = codes - 127 - exponent[:, None]
+    return exponent, delta, max_mag, nonzero
+
+
+def _channel_scales_np(q16: np.ndarray, s16: np.ndarray) -> np.ndarray:
+    blocks, stream = q16.shape
+    groups = stream // 1024
+    codes = (s16.reshape(blocks, groups, 128) >> 7).astype(np.int16)
+    raw = q16.view(np.uint8).reshape(blocks, groups, 16, 128)
+    exponent, _, _, _ = _channel_exponents_np(
+        raw.transpose(0, 3, 1, 2).reshape(blocks * 128, groups, 16),
+        codes.transpose(0, 2, 1).reshape(blocks * 128, groups),
+    )
+    exponent = exponent.reshape(blocks, 128)
+    return np.ascontiguousarray(((exponent + 127) << 7).astype("<u2"))
+
+
+def _flush_subnormal_nibbles_np(raw_g: np.ndarray, delta: np.ndarray) -> np.ndarray:
+    """Zero only nibbles with ``exp_base(mag) + delta <= 0`` when ``delta < -5`` (bit-identical for ``delta >= -5``)."""
+    need = (delta < -5)[..., None]
+    if not need.any():
+        return raw_g
+    out = raw_g.copy()
+    thresh = np.where(delta < -5, np.minimum((-5 - delta) * 2 - 1, 7), 0)[..., None]
+    lo_flush = need & ((out & 7) <= thresh)
+    hi_flush = need & (((out >> 4) & 7) <= thresh)
+    if lo_flush.any():
+        out = np.where(lo_flush, out & 240, out)
+    if hi_flush.any():
+        out = np.where(hi_flush, out & 15, out)
+    return out
+
+
+def prepare_n256_from_n128(q16: np.ndarray, s16: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack N128 ``(q16, s16)`` arrays into N256 ``(q, planes, channel)`` with ``compact_scales=False``."""
+    if (
+        q16.dtype != np.dtype("<i2")
+        or s16.dtype != np.dtype("<u2")
+        or q16.ndim != 2
+        or s16.ndim != 2
+        or q16.shape[0] != s16.shape[0]
+        or q16.shape[1] % 4096
+        or q16.shape[1] != s16.shape[1] * 8
+    ):
+        raise ValueError(f"Expected matching N128/K128 Q16/S16 arrays, got {q16.shape} {q16.dtype}, {s16.shape} {s16.dtype}")
+    blocks, stream = q16.shape
+    if blocks % 2:
+        raise ValueError("N256 expert output width must be divisible by 256")
+    k = stream // 32
+    groups = k // 32
+    n = blocks * 128
+
+    raw = q16.view(np.uint8).reshape(blocks, k // 2, 128)
+    raw_row_major = raw.transpose(0, 2, 1).reshape(n, groups, 16)
+    codes_rm = (s16.reshape(blocks, groups, 128).transpose(0, 2, 1) >> 7).astype(np.int16).reshape(n, groups)
+    exponent, delta_rm, _, nonzero_rm = _channel_exponents_np(raw_row_major, codes_rm)
+    if (delta_rm < -5).any():
+        raw_flushed = _flush_subnormal_nibbles_np(raw_row_major, delta_rm)
+        raw = raw_flushed.reshape(blocks, 128, k // 2).transpose(0, 2, 1)
+
+    packed = np.empty((blocks // 2, k, 128), dtype=np.uint8)
+    for half in range(2):
+        rows = raw[half::2]
+        low = rows[..., 0::2]
+        high = rows[..., 1::2]
+        packed[:, 0::2, half * 64 : (half + 1) * 64] = (low & 15) | ((high & 15) << 4)
+        packed[:, 1::2, half * 64 : (half + 1) * 64] = (low >> 4) | (high & 240)
+    q = np.ascontiguousarray(packed).view("<i2").reshape(n // 256, k * 64)
+
+    channels = np.ascontiguousarray(((exponent.reshape(blocks, 128) + 127) << 7).astype("<u2"))
+    codes = (s16.reshape(blocks, groups, 128) >> 7).astype(np.uint8)
+    original = codes.reshape(blocks // 2, 2, groups, 128).transpose(0, 2, 1, 3).reshape(n // 256, groups, 256)
+    channel = np.ascontiguousarray(channels.reshape(n // 256, 256))
+    channel_code = (channel >> 7).astype(np.int16)
+    delta_b = original.astype(np.int16) - channel_code[:, None, :]
+    nz_b = nonzero_rm.reshape(n // 256, 256, groups).transpose(0, 2, 1)
+    offsets = np.where((delta_b <= -9) | (~nz_b), 0, (delta_b * 8) & 255).astype(np.uint8)
+    planes = np.ascontiguousarray(np.concatenate((original, offsets), axis=-1)).view("<i2").reshape(n // 256, k * 8)
+    return q, planes, channel
+
+
+def restore_expert(q: np.ndarray, planes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Recover exact N128 ``(q16, s16)`` NumPy arrays from N256 ``(q, planes)``."""
+    if q.dtype != np.dtype("<i2") or planes.dtype != np.dtype("<i2") or q.ndim != 2:
+        raise ValueError("N256 storage must use rank-2 int16 expert tensors")
+    blocks, stream = q.shape
+    k = stream // 64
+    compact = planes.shape == (blocks, k * 4 + 128)
+    if stream % 8192 or (not compact and planes.shape != (blocks, k * 8)):
+        raise ValueError(f"Invalid N256/K128 dimensions: q={q.shape}, planes={planes.shape}")
+    packed = q.view(np.uint8).reshape(blocks, k, 128)
+    raw = np.empty((blocks * 2, k // 2, 128), dtype=np.uint8)
+    for half in range(2):
+        even = packed[:, 0::2, half * 64 : (half + 1) * 64]
+        odd = packed[:, 1::2, half * 64 : (half + 1) * 64]
+        raw[half::2, :, 0::2] = (even & 15) | ((odd & 15) << 4)
+        raw[half::2, :, 1::2] = (even >> 4) | (odd & 240)
+    original = (
+        planes.view(np.uint8).reshape(blocks, k // 32 + 1, 256)[:, :-1]
+        if compact
+        else planes.view(np.uint8).reshape(blocks, k // 32, 512)[..., :256]
+    )
+    codes = original.reshape(blocks, k // 32, 2, 128).transpose(0, 2, 1, 3).reshape(blocks * 2, (k // 32) * 128)
+    return np.ascontiguousarray(raw).view("<i2").reshape(blocks * 2, k * 32), np.ascontiguousarray(codes.astype("<u2") << 7)
+
+
+def hf_mxfp4_to_n256(packed_u8: torch.Tensor, scale_u8: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert one HF MXFP4 expert matrix ``(uint8 [N, K/2], uint8 [N, K/32])`` to N256 ``(q, s, channel)``.
+
+    Single-pass CPU packing (returns ``int16 [N/256, K*64]``, ``int16 [N/256, K*8]``,
+    ``bfloat16 [N/256, 256]``), flushing strictly unrepresentable subnormal nibbles
+    when ``delta < -5`` while remaining bit-identical for all ``delta >= -5`` groups.
+    """
+    if packed_u8.ndim != 2 or packed_u8.dtype != torch.uint8 or scale_u8.ndim != 2 or scale_u8.dtype != torch.uint8:
+        raise ValueError(
+            f"hf_mxfp4_to_n256 expects uint8 2D tensors, got {packed_u8.dtype} {tuple(packed_u8.shape)}, "
+            f"{scale_u8.dtype} {tuple(scale_u8.shape)}"
+        )
+    n, k_bytes = packed_u8.shape
+    k = k_bytes * 2
+    if n <= 0 or n % 256 or k <= 0 or k % K_BLOCK or tuple(scale_u8.shape) != (n, k // SCALE_GROUP):
+        raise ValueError(
+            f"hf_mxfp4_to_n256 requires N%256==0, K%128==0, scale=[N,K/32]; got weight={tuple(packed_u8.shape)}, "
+            f"scale={tuple(scale_u8.shape)}"
+        )
+    groups = k // SCALE_GROUP
+    blocks = n // 256
+    packed_np = packed_u8.detach().cpu().contiguous().numpy()
+    scale_np = scale_u8.detach().cpu().contiguous().numpy()
+
+    raw_g = packed_np.reshape(n, groups, 16)
+    codes = scale_np.astype(np.int16)
+    exponent, delta, _, nonzero = _channel_exponents_np(raw_g, codes)
+    packed_work = _flush_subnormal_nibbles_np(raw_g, delta).reshape(blocks, 128, 2, k_bytes)
+
+    even = packed_work[:, :, 0, :]
+    odd = packed_work[:, :, 1, :]
+    k_even = (even & 15) | ((odd & 15) << 4)
+    k_odd = (even >> 4) | (odd & 240)
+    q = (
+        np.ascontiguousarray(np.stack((k_even, k_odd), axis=-1).reshape(blocks, 128, k).transpose(0, 2, 1))
+        .view("<i2")
+        .reshape(blocks, k * 64)
+    )
+
+    channel_u16 = np.ascontiguousarray(((exponent.reshape(blocks, 256) + 127) << 7).astype("<u2"))
+    original = np.ascontiguousarray(scale_np.reshape(blocks, 256, groups).transpose(0, 2, 1))
+    delta_b = delta.reshape(blocks, 256, groups).transpose(0, 2, 1)
+    nz_b = nonzero.reshape(blocks, 256, groups).transpose(0, 2, 1)
+    offsets = np.where((delta_b <= -9) | (~nz_b), 0, (delta_b * 8) & 255).astype(np.uint8)
+    planes = np.ascontiguousarray(np.concatenate((original, offsets), axis=-1)).view("<i2").reshape(blocks, k * 8)
+    return torch.from_numpy(q), torch.from_numpy(planes), torch.from_numpy(channel_u16.view("<i2")).view(torch.bfloat16)
+
+
+def _pack_bytes_to_i16(low_high_u8_i32: torch.Tensor) -> torch.Tensor:
+    """Pack adjacent byte pairs ``[..., 2]`` (in ``int32``) into little-endian ``int16`` without uint8 views."""
+    b0 = low_high_u8_i32[..., 0]
+    b1 = low_high_u8_i32[..., 1]
+    words = (((b0 | (b1 << 8)) + 32768) & 65535) - 32768
+    return words.to(torch.int16)
+
+
+def hf_mxfp4_to_n256_device_batch(
+    packed_u8: torch.Tensor,
+    scale_u8: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Batched HPU/PyTorch conversion from HF ``(uint8 [C, N, K/2], uint8 [C, N, K/32])`` to N256 ``(q, s, channel)``.
+
+    Uses ``int32`` bitwise arithmetic (safe on Gaudi2) and matches CPU ``hf_mxfp4_to_n256`` bit-for-bit.
+    """
+    if packed_u8.ndim != 3 or packed_u8.dtype != torch.uint8 or scale_u8.ndim != 3 or scale_u8.dtype != torch.uint8:
+        raise ValueError(
+            f"hf_mxfp4_to_n256_device_batch expects uint8 3D tensors, got {packed_u8.dtype} {tuple(packed_u8.shape)}, "
+            f"{scale_u8.dtype} {tuple(scale_u8.shape)}"
+        )
+    c_dim, n, k_bytes = packed_u8.shape
+    k = k_bytes * 2
+    if c_dim <= 0 or n <= 0 or n % 256 or k <= 0 or k % K_BLOCK or tuple(scale_u8.shape) != (c_dim, n, k // SCALE_GROUP):
+        raise ValueError(
+            f"hf_mxfp4_to_n256_device_batch requires C>0, N%256==0, K%128==0; got {tuple(packed_u8.shape)}, {tuple(scale_u8.shape)}"
+        )
+    groups = k // SCALE_GROUP
+    blocks = n // 256
+    dev = packed_u8.device
+
+    raw_g = packed_u8.to(torch.int32).reshape(c_dim, n, groups, 16)
+    max_mag = torch.maximum((raw_g & 7).amax(-1), ((raw_g >> 4) & 7).amax(-1))
+    nonzero = max_mag != 0
+    codes = scale_u8.to(torch.int32)
+    lut = torch.tensor(_CHANNEL_MAX_OFFSETS, dtype=torch.int32, device=dev)
+    exponent = (codes - 127 + lut[max_mag.long()]).amax(-1)
+    exponent = torch.where(nonzero.any(-1), exponent, 0)
+    channel_codes = exponent + 127
+    delta = codes - channel_codes.unsqueeze(-1)
+
+    need = (delta < -5).unsqueeze(-1)
+    thresh = torch.where(delta < -5, ((-5 - delta) * 2 - 1).clamp(max=7), 0).unsqueeze(-1)
+    lo_keep = (~need) | ((raw_g & 7) > thresh)
+    hi_keep = (~need) | (((raw_g >> 4) & 7) > thresh)
+    w_flushed = torch.where(lo_keep, raw_g, raw_g & 240)
+    w_flushed = torch.where(hi_keep, w_flushed, w_flushed & 15)
+
+    pairs = w_flushed.reshape(c_dim, blocks, 128, 2, k_bytes)
+    even = pairs[:, :, :, 0, :]
+    odd = pairs[:, :, :, 1, :]
+    k_even = (even & 15) | ((odd & 15) << 4)
+    k_odd = (even >> 4) | (odd & 240)
+    packed_bytes = torch.stack((k_even, k_odd), dim=-1).reshape(c_dim, blocks, 128, k).transpose(2, 3)
+    q = _pack_bytes_to_i16(packed_bytes.reshape(c_dim, blocks, k, 64, 2)).reshape(c_dim, blocks, k * 64)
+
+    original = codes.reshape(c_dim, blocks, 256, groups).transpose(2, 3)
+    delta_b = delta.reshape(c_dim, blocks, 256, groups).transpose(2, 3)
+    nz_b = nonzero.reshape(c_dim, blocks, 256, groups).transpose(2, 3)
+    offsets = torch.where((delta_b <= -9) | (~nz_b), 0, (delta_b * 8) & 255)
+    planes = _pack_bytes_to_i16(torch.cat((original, offsets), dim=-1).reshape(c_dim, blocks, groups, 256, 2)).reshape(
+        c_dim, blocks, k * 8
+    )
+
+    ch_words = (((channel_codes.reshape(c_dim, blocks, 256) << 7) + 32768) & 65535) - 32768
+    channel = ch_words.to(torch.int16).view(torch.bfloat16)
+    return q.contiguous(), planes.contiguous(), channel.contiguous()
+
+
+def restore_n256_to_hf(q: torch.Tensor, planes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recover the exact HF ``(packed_u8 [N, K/2], scale_u8 [N, K/32])`` tensors from N256 ``(q, planes)``."""
+    q_np = q.detach().cpu().contiguous().numpy().astype("<i2", copy=False)
+    p_np = planes.detach().cpu().contiguous().numpy().astype("<i2", copy=False)
+    q16, s16 = restore_expert(q_np, p_np)
+    blocks, stream = q16.shape
+    k_bytes = stream // 64
+    groups = s16.shape[1] // 128
+    packed = np.ascontiguousarray(q16.view(np.uint8).reshape(blocks, k_bytes, 64, 2).transpose(0, 2, 3, 1)).reshape(
+        blocks * 128, k_bytes
+    )
+    scales = np.ascontiguousarray(
+        ((s16.reshape(blocks, groups, 128).transpose(0, 2, 1) >> 7) & 255).astype(np.uint8)
+    ).reshape(blocks * 128, groups)
+    return torch.from_numpy(packed), torch.from_numpy(scales)
+
+
+def _env_pos_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    return max(1, int(raw)) if raw else default
+
+
+def select_route_block_rows(num_tokens: int) -> int:
+    """Choose the grouped N256 tile row count ``M_tile`` from token count ``M``."""
+    if num_tokens <= 64:
+        return 2 if (not is_exact_mode() and has_custom_op("custom_deepseek_v41_grouped_n256_fast_fp8_gaudi2")) else 4
+    if num_tokens <= 256:
+        return 8
+    if num_tokens <= 1024:
+        return 16
+    return _env_pos_int("DEEPINFER_HPU_N256_PREFILL_BR", 64)
+
+
+def _has_fast_grouped_n256() -> bool:
+    return not is_exact_mode() and has_custom_op("custom_deepseek_v41_grouped_n256_fast_fp8_gaudi2")
+
+
+def select_n256_compile_config(m: int, n_local: int, moe_tier: int) -> tuple[int, int | None]:
+    """Return ``(block_rows, max_blocks)`` for EP8 N256 grouped execution."""
+    if not torch.compiler.is_compiling():
+        return select_route_block_rows(m), None
+    fast_avail = _has_fast_grouped_n256()
+    if n_local >= 32:
+        if m <= 48:
+            if moe_tier == 0:
+                return (
+                    _env_pos_int("DEEPINFER_HPU_N256_BR_SPARSE", 1),
+                    _env_pos_int("DEEPINFER_HPU_N256_CAP_SPARSE", 10),
+                )
+            if fast_avail:
+                return (
+                    _env_pos_int("DEEPINFER_HPU_N256_BR_DENSE", 2),
+                    _env_pos_int("DEEPINFER_HPU_N256_CAP_DENSE", 32),
+                )
+            return 4, _env_pos_int("DEEPINFER_HPU_N256_CAP_DENSE", 44)
+        if m <= 256:
+            return 8, _env_pos_int("DEEPINFER_HPU_N256_CAP_C32", 44)
+        if m <= 512:
+            return 16, _env_pos_int("DEEPINFER_HPU_N256_CAP_C64", 64)
+        if m <= 768:
+            return 16, _env_pos_int("DEEPINFER_HPU_N256_CAP_C128", 92)
+        br = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_BR", 64)
+        total_phy = _env_pos_int("DEEPINFER_HPU_TOTAL_PHY_EXPERTS", n_local * 8)
+        skew_num = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_SKEW_PCT", 165)
+        expected_local_routes = (m * 6 * n_local + total_phy - 1) // total_phy
+        max_local_blocks = ((expected_local_routes * skew_num // 100) + br - 1) // br + n_local
+        full_cap = min(m * 6, (m * 6 + n_local * (br - 1)) // br)
+        return br, min(full_cap, max(64, ((max_local_blocks + 15) // 16) * 16))
+    # DFlash (E_local=16, topk=3): br=1 cap=6 sparse fast path for C1/C2, (4, 20) for C8.
+    if m <= 48:
+        if moe_tier == 0:
+            return (
+                _env_pos_int("DEEPINFER_HPU_N256_DSPARK_BR_SPARSE", 1),
+                _env_pos_int("DEEPINFER_HPU_N256_DSPARK_CAP_SPARSE", 6),
+            )
+        return 4, _env_pos_int("DEEPINFER_HPU_N256_DSPARK_CAP_DENSE", 20)
+    if m <= 256:
+        return 8, _env_pos_int("DEEPINFER_HPU_N256_DSPARK_CAP_C32", 28)
+    if m <= 512:
+        return 16, _env_pos_int("DEEPINFER_HPU_N256_DSPARK_CAP_C64", 36)
+    br_d = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_BR", 64)
+    total_d_phy = _env_pos_int("DEEPINFER_HPU_TOTAL_DFLASH_PHY_EXPERTS", n_local * 8)
+    skew_d = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_SKEW_PCT", 165)
+    exp_d = (m * 3 * n_local + total_d_phy - 1) // total_d_phy
+    est_d = ((exp_d * skew_d // 100) + br_d - 1) // br_d + n_local
+    full_d = min(m * 3, (m * 3 + n_local * (br_d - 1)) // br_d)
+    return br_d, min(full_d, max(32, ((est_d + 15) // 16) * 16))
+
+
+def device_route_blocks_ep8(
+    local_ids: torch.Tensor,
+    is_local: torch.Tensor,
+    n_local: int,
+    rows: int,
+    max_blocks: int | None = None,
+    pad_mult: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build EP8-local route blocks and inverse gather mapping on-device with zero CPU sync.
+
+    Non-local / invalid routes (``~is_local``) are mapped to sentinel ``n_local`` so ``counts``
+    and ``slots`` only contain routes belonging to ``[0, n_local - 1]``. Unused blocks receive
+    ``experts = -1`` and ``slots = -1``; unmapped/sentinel routes point ``inv_routes`` to
+    ``capacity * rows`` (where ``routed_experts_n256_grouped_fp8`` appends a zero row).
+    """
+    if local_ids.ndim != 2 or is_local.shape != local_ids.shape:
+        raise ValueError(f"Expected 2D local_ids/is_local with matching shapes, got {local_ids.shape}, {is_local.shape}")
+    if rows not in (1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 1024) or n_local <= 0:
+        raise ValueError(f"Invalid rows={rows} or n_local={n_local}")
+    routes = local_ids.numel()
+    if routes <= 0:
+        raise ValueError("device_route_blocks_ep8 requires non-empty local_ids")
+    if routes * (n_local + 1) >= 2**31:
+        raise ValueError(f"Route sort key exceeds int32 capacity: {routes=}, {n_local=}")
+
+    device = local_ids.device
+    flat_local = torch.where(is_local.reshape(-1), local_ids.reshape(-1), n_local).to(torch.int32)
+    expert_range = torch.arange(n_local, dtype=torch.int32, device=device)
+    counts = (flat_local[None] == expert_range[:, None]).sum(-1, dtype=torch.int32)
+    route_ends = counts.cumsum(0, dtype=torch.int32)
+    block_counts = (counts + rows - 1) // rows
+    block_ends = block_counts.cumsum(0, dtype=torch.int32)
+
+    full_cap = min(routes, (routes + n_local * (rows - 1)) // rows)
+    pad = max(1, int(pad_mult))
+    if max_blocks is not None and max_blocks > 0:
+        capacity = min(full_cap, max_blocks)
+    elif not torch.compiler.is_compiling() and full_cap > 32:
+        active_blocks = int(block_ends[-1].item())
+        capacity = min(full_cap, max(pad, ((active_blocks + pad - 1) // pad) * pad))
+    else:
+        capacity = full_cap
+    total_slots = capacity * rows
+
+    keys = flat_local * routes + torch.arange(routes, dtype=torch.int32, device=device)
+    order = keys.sort().values.remainder(routes).to(torch.int32)
+
+    block = torch.arange(capacity, dtype=torch.int32, device=device)
+    owners = (block[:, None] >= block_ends[None]).sum(-1, dtype=torch.int32)
+    safe_owners = owners.clamp(max=n_local - 1).long()
+    relative_block = block - (block_ends - block_counts)[safe_owners]
+    local_row = relative_block[:, None] * rows + torch.arange(rows, dtype=torch.int32, device=device)[None]
+    valid = (owners[:, None] < n_local) & (local_row < counts[safe_owners, None])
+    sorted_slots = (route_ends - counts)[safe_owners, None] + local_row
+    slots = torch.where(valid, order[sorted_slots.clamp(0, routes - 1).long()], -1)
+    experts = torch.where(slots[:, :1].T >= 0, safe_owners.int().reshape(1, capacity), -1).to(torch.int32).contiguous()
+
+    inverse = torch.full((routes + 1,), total_slots, dtype=torch.int32, device=device)
+    slot_dst = torch.where(slots >= 0, slots, routes).reshape(-1).long()
+    inverse.scatter_(0, slot_dst, torch.arange(total_slots, dtype=torch.int32, device=device))
+    inv_routes = inverse[:routes].long()
+    return experts, slots, inv_routes
+
+
+def dynamic_quant_bf16(x_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize BF16 ``[M, H]`` activations to Gaudi2 E4M3 ``[M, H]`` + FP32 scale ``[M, 1]``."""
+    if x_bf16.size(0) == 0:
+        return (
+            torch.empty(x_bf16.shape, dtype=torch.float8_e4m3fn, device=x_bf16.device),
+            torch.empty((0, 1), dtype=torch.float32, device=x_bf16.device),
+        )
+    if x_bf16.device.type == "hpu" and has_custom_op("custom_deepseek_v41_dynamic_quant_bf16_gaudi2"):
+        op = get_custom_op("custom_deepseek_v41_dynamic_quant_bf16_gaudi2")
+        return op(x_bf16.contiguous())
+    return fast_per_row_fp8_cast(x_bf16)
+
+
+def _dequant_mxfp4_cpu(packed_u8: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+    wide = packed_u8.to(torch.int32)
+    nibbles = torch.stack((wide & 0x0F, wide >> 4), dim=-1).flatten(-2)
+    magnitude = nibbles & 7
+    value = torch.where(
+        magnitude <= 4,
+        magnitude.float() * 0.5,
+        torch.where(magnitude == 5, 3.0, torch.where(magnitude == 6, 4.0, 6.0)),
+    )
+    value = (value.view(torch.int32) | ((nibbles >> 3) << 31)).view(torch.float32)
+    exponents = (scale_u8.to(torch.int32) - 127).repeat_interleave(SCALE_GROUP, dim=-1)
+    return torch.ldexp(value, exponents)
+
+
+def _cpu_grouped_n256_fallback(
+    a_fp8: torch.Tensor,
+    a_scale: torch.Tensor,
+    experts: torch.Tensor,
+    route_w: torch.Tensor,
+    q13: torch.Tensor,
+    q2: torch.Tensor,
+    s13: torch.Tensor,
+    s2: torch.Tensor,
+) -> torch.Tensor:
+    """Reference CPU fallback matching ``custom_deepseek_v41_grouped_n256_fp8_gaudi2`` semantics."""
+    g, m, h = a_fp8.shape
+    out = torch.zeros((g, m, h), dtype=torch.bfloat16, device=a_fp8.device)
+    n_experts = q13.shape[0]
+    a_f32 = a_fp8.float() * a_scale
+    for gi in range(g):
+        exp = int(experts[0, gi].item())
+        if exp < 0 or exp >= n_experts:
+            continue
+        w13_u8, sc13_u8 = restore_n256_to_hf(q13[exp], s13[exp])
+        w2_u8, sc2_u8 = restore_n256_to_hf(q2[exp], s2[exp])
+        w13 = _dequant_mxfp4_cpu(w13_u8, sc13_u8)
+        w2 = _dequant_mxfp4_cpu(w2_u8, sc2_u8)
+        proj = a_f32[gi] @ w13.T
+        gate, up = proj.chunk(2, dim=-1)
+        gate = gate.clamp(max=10.0)
+        up = up.clamp(-10.0, 10.0)
+        hidden = (F.silu(gate) * up * route_w[gi].unsqueeze(-1)).to(torch.bfloat16).float()
+        out[gi] = (hidden @ w2.T).to(torch.bfloat16)
+    return out
+
+
+def routed_experts_n256_direct_fixed48(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    first_expert: int,
+    n_local: int,
+    q13: torch.Tensor,
+    q2: torch.Tensor,
+    s13: torch.Tensor,
+    s2: torch.Tensor,
+    lookup: torch.Tensor | None,
+    ch13: torch.Tensor,
+    ch2: torch.Tensor,
+    *,
+    block_rows: int,
+    g_tail: int,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Run fixed-group ``n_local`` + bounded overflow-tail N256 MoE via ``grouped_n256_fast``.
+
+    Avoids ``device_route_blocks_ep8`` block-search for C32/C64/C128 decode batches while
+    handling skewed expert loads in an overflow tail with static inverse-gather reduction.
+    """
+    m, k = topk_idx.shape
+    h = x_fp8.shape[1]
+    device = x_fp8.device
+    routes = m * k
+    if routes * (n_local + 1) >= 2**31:
+        raise ValueError(f"Route sort key exceeds int32 capacity: {routes=}, {n_local=}")
+
+    op = get_custom_op("custom_deepseek_v41_grouped_n256_fast_fp8_gaudi2")
+    if op is None:
+        raise RuntimeError("routed_experts_n256_direct_fixed48 requires custom_deepseek_v41_grouped_n256_fast_fp8_gaudi2")
+
+    local_ids = topk_idx - first_expert
+    is_local = (local_ids >= 0) & (local_ids < n_local)
+    flat_local = torch.where(is_local.reshape(-1), local_ids.reshape(-1), n_local).to(torch.int32)
+    expert_range = torch.arange(n_local, dtype=torch.int32, device=device)
+    counts = (flat_local[None] == expert_range[:, None]).sum(-1, dtype=torch.int32)
+    ends = counts.cumsum(0, dtype=torch.int32)
+    starts = ends - counts
+    rrange = torch.arange(routes, dtype=torch.int32, device=device)
+    order = (flat_local * routes + rrange).sort().values.remainder(routes).to(torch.int32)
+
+    col = torch.arange(block_rows, dtype=torch.int32, device=device)
+    valid_main = col[None, :] < counts[:, None]
+    slots_main = order[(starts[:, None] + col[None, :]).clamp(0, routes - 1).long()]
+    fixed_ids = expert_range.reshape(1, n_local)
+
+    ov_counts = (counts - block_rows).clamp(min=0)
+    ov_blocks = (ov_counts + block_rows - 1) // block_rows
+    ov_ends = ov_blocks.cumsum(0, dtype=torch.int32)
+    tail_groups = g_tail if torch.compiler.is_compiling() else min(int(ov_ends[-1].item()), max(0, 384 - n_local))
+
+    if tail_groups > 0:
+        ov_block = torch.arange(tail_groups, dtype=torch.int32, device=device)
+        owners = (ov_block[:, None] >= ov_ends[None]).sum(-1, dtype=torch.int32)
+        active_ov = owners < n_local
+        safe_own = owners.clamp(max=n_local - 1).long()
+        rel_b = ov_block - (ov_ends - ov_blocks)[safe_own]
+        local_r = block_rows + rel_b[:, None] * block_rows + col[None, :]
+        valid_tail = active_ov[:, None] & (local_r < counts[safe_own, None])
+        slots_tail = order[(starts[safe_own, None] + local_r).clamp(0, routes - 1).long()]
+        tail_ids = torch.where(active_ov, safe_own.to(torch.int32), 0).reshape(1, tail_groups)
+        all_ids = torch.cat((fixed_ids, tail_ids), dim=1).contiguous()
+        all_slots = torch.cat((slots_main.reshape(-1), slots_tail.reshape(-1)), dim=0)
+        all_valid = torch.cat((valid_main.reshape(-1), valid_tail.reshape(-1)), dim=0)
+        g_total = n_local + tail_groups
+    else:
+        all_ids = fixed_ids.contiguous()
+        all_slots = slots_main.reshape(-1)
+        all_valid = valid_main.reshape(-1)
+        g_total = n_local
+
+    total_slots = g_total * block_rows
+    inv = torch.full((routes + 1,), total_slots, dtype=torch.int32, device=device)
+    dst = torch.where(all_valid, all_slots, routes).long()
+    inv.scatter_(0, dst, torch.arange(total_slots, dtype=torch.int32, device=device))
+    inv_routes = inv[:routes].long()
+
+    ftok = (all_slots // k).long()
+    quant_u8 = x_fp8.contiguous().view(torch.uint8)
+    scale_c = x_scale.contiguous()
+    flat_weights = topk_weights.reshape(-1).float()
+    lookup_dev = mxfp4_bf16_lut(device) if lookup is None else lookup.contiguous()
+
+    a_fp8 = quant_u8.index_select(0, ftok).reshape(g_total, block_rows, h).view(torch.float8_e4m3fn).contiguous()
+    a_scale = scale_c.index_select(0, ftok).reshape(g_total, block_rows, 1).contiguous()
+    c_rw = torch.where(all_valid, flat_weights.index_select(0, all_slots.long()), 0.0).reshape(g_total, block_rows).float().contiguous()
+
+    group_out = op(a_fp8, a_scale, all_ids, c_rw, q13, q2, s13, s2, lookup_dev, ch13, ch2).reshape(total_slots, h)
+    zero_row = torch.zeros((1, h), dtype=group_out.dtype, device=device)
+    ordered = torch.cat((group_out, zero_row), dim=0).index_select(0, inv_routes).reshape(m, k, h)
+    total = ordered.float().sum(dim=1)
+    return total if out_dtype == torch.float32 else total.to(out_dtype)
+
+
+def _routed_experts_n256_prefill_1x_fp8(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    first_expert: int,
+    n_local: int,
+    q13: torch.Tensor,
+    q2: torch.Tensor,
+    s13: torch.Tensor,
+    s2: torch.Tensor,
+    lookup: torch.Tensor | None,
+    ch13: torch.Tensor,
+    ch2: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor | None:
+    """1x N256->FP8 decode + compact local-only 3D batched fp8_gemm_v2 for Eager Prefill (m > 768).
+
+    Decodes each local expert once per layer (instead of once per block), filters to local routes
+    (~1/8 of m*k) before sorting, and accumulates only valid local rows via index_add_.
+    """
+    device = x_fp8.device
+    op_dec = get_custom_op("custom_deepseek_v41_expert_n256_fp8_gaudi2")
+    op_dq = get_custom_op("custom_deepseek_v41_dynamic_quant_bf16_gaudi2")
+    if op_dec is None or op_dq is None or n_local <= 0:
+        return None
+    m, k = topk_idx.shape
+    h = x_fp8.shape[1]
+    inter = q2.shape[2] // 64
+    if m == 0 or inter % 128 != 0:
+        return None
+
+    local_ids = topk_idx - first_expert
+    flat_e = local_ids.reshape(-1)
+    is_local = (flat_e >= 0) & (flat_e < n_local)
+    nz = is_local.nonzero().squeeze(-1)
+    num_local = int(nz.numel())
+    if num_local == 0:
+        return torch.zeros((m, h), dtype=out_dtype, device=device)
+
+    loc_e = flat_e.index_select(0, nz).to(torch.int32)
+    counts = torch.bincount(loc_e.long(), minlength=n_local).to(torch.int32)
+    counts_cpu = [int(c) for c in counts.tolist()]
+    max_c = max(counts_cpu, default=0)
+    if max_c <= 0:
+        return torch.zeros((m, h), dtype=out_dtype, device=device)
+
+    dq_max_rows = 98304
+    dq_max_width = max(64, ((dq_max_rows // max(1, n_local)) // 64) * 64)
+    win_cap = min(_env_pos_int("DEEPINFER_HPU_N256_PREFILL_1X_WIN_CAP", 2048), dq_max_width)
+    main_max_cap = min(_env_pos_int("DEEPINFER_HPU_N256_PREFILL_1X_MAIN_MAX", 2048), dq_max_width)
+
+    def _safe_op_dq(t_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        t_c = t_bf16.contiguous()
+        rows_dq = t_c.shape[0]
+        if rows_dq <= dq_max_rows:
+            return op_dq(t_c)
+        q_parts: list[torch.Tensor] = []
+        s_parts: list[torch.Tensor] = []
+        for r0 in range(0, rows_dq, dq_max_rows):
+            q_c, s_c = op_dq(t_c[r0 : min(rows_dq, r0 + dq_max_rows)].contiguous())
+            q_parts.append(q_c.contiguous().view(torch.uint8))
+            s_parts.append(s_c.contiguous())
+        return torch.cat(q_parts, dim=0).view(torch.float8_e4m3fn), torch.cat(s_parts, dim=0)
+    tail_2d_enabled = os.environ.get("DEEPINFER_HPU_N256_PREFILL_2D_TAIL", "1") != "0"
+    avg_c = max(1, (num_local + n_local - 1) // n_local)
+    if not tail_2d_enabled:
+        max_skew_ratio = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_1X_MAX_SKEW_RATIO", 6)
+        max_windows = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_1X_MAX_WINDOWS", 6)
+        skew_cap = min(max_windows * win_cap, max(2 * win_cap, avg_c * max_skew_ratio))
+        explicit_max_c = int(os.environ.get("DEEPINFER_HPU_N256_PREFILL_1X_MAX_SKEW", "0") or "0")
+        if explicit_max_c > 0:
+            skew_cap = explicit_max_c
+        if max_c > skew_cap:
+            return None
+
+    lookup_dev = mxfp4_bf16_lut(device) if lookup is None else lookup.contiguous()
+    w13_parts: list[torch.Tensor] = []
+    w2_parts: list[torch.Tensor] = []
+    for off in range(0, n_local, 16):
+        cnt = min(16, n_local - off)
+        ids_c = torch.arange(cnt, dtype=torch.int32, device=device).reshape(1, cnt)
+        w13_parts.append(op_dec(ids_c, q13[off : off + cnt], s13[off : off + cnt], lookup_dev, True).contiguous().view(torch.uint8))
+        w2_parts.append(op_dec(ids_c, q2[off : off + cnt], s2[off : off + cnt], lookup_dev, True).contiguous().view(torch.uint8))
+    w13_fp8 = torch.cat(w13_parts, dim=0).view(torch.float8_e4m3fn)
+    w2_fp8 = torch.cat(w2_parts, dim=0).view(torch.float8_e4m3fn)
+    del w13_parts, w2_parts
+    s13_ch = ch13.reshape(n_local, 1, 2 * inter).float().contiguous()
+    s2_ch = ch2.reshape(n_local, 1, h).float().contiguous()
+
+    loc_tok = (nz // k).to(torch.int32)
+    loc_w = topk_weights.reshape(-1).index_select(0, nz).float()
+
+    key_dtype = torch.int64 if (n_local * num_local) >= (1 << 30) else torch.int32
+    keys = loc_e.to(key_dtype) * num_local + torch.arange(num_local, dtype=key_dtype, device=device)
+    order = keys.sort().values.remainder(num_local).long()
+    s_tok = loc_tok.index_select(0, order).long()
+    s_w = loc_w.index_select(0, order)
+
+    ends = counts.cumsum(0, dtype=torch.int32)
+    starts = ends - counts
+
+    x_u8 = x_fp8.contiguous().view(torch.uint8)
+    x_scale_c = x_scale.contiguous()
+    # Extra dummy row `m` absorbs invalid padded lanes in index_add_ without a per-window valid.nonzero() D2H sync.
+    out_padded = torch.zeros((m + 1, h), dtype=torch.float32, device=device)
+    dummy_tok = torch.full((1,), m, dtype=torch.long, device=device)
+
+    max_c_aligned = max(64, ((max_c + 63) // 64) * 64)
+    if tail_2d_enabled:
+        # Single static-aligned 3D main window covering ~95%+ routed tokens across all 48 local experts;
+        # only the few hot experts exceeding `main_width` run 2D fp8_gemm_v2 overflow tails below.
+        target_main = min(main_max_cap, max(win_cap, ((avg_c * 3) // 2)))
+        main_width = min(max_c_aligned, max(64, ((target_main + 63) // 64) * 64))
+        window_plan = ((0, main_width),)
+    else:
+        main_width = max_c_aligned
+        window_plan = tuple(
+            (off, min(win_cap, max(64, ((max_c - off + 63) // 64) * 64)))
+            for off in range(0, max_c, win_cap)
+        )
+
+    for offset, width in window_plan:
+        r_idx = offset + torch.arange(width, dtype=torch.int32, device=device)
+        valid = r_idx[None, :] < counts[:, None]
+        pos = (starts[:, None] + r_idx[None, :]).clamp(0, num_local - 1).long().reshape(-1)
+        tok_mat = s_tok.index_select(0, pos)
+        w_mat = torch.where(valid, s_w.index_select(0, pos).reshape(n_local, width), 0.0).unsqueeze(-1)
+
+        a_fp8 = x_u8.index_select(0, tok_mat).reshape(n_local, width, h).view(torch.float8_e4m3fn)
+        a_scale = x_scale_c.index_select(0, tok_mat).reshape(n_local, width, 1)
+
+        gate_up = torch.ops.hpu.fp8_gemm_v2(
+            a_fp8, False, w13_fp8, False, None, torch.bfloat16, a_scale, s13_ch, None, False
+        )
+        gate, up = gate_up.chunk(2, dim=-1)
+        gate_f = gate.float().clamp(max=10.0)
+        up_f = up.float().clamp(-10.0, 10.0)
+        mid = (F.silu(gate_f) * up_f * w_mat).to(torch.bfloat16)
+        in_fp8, in_scale = _safe_op_dq(mid.reshape(n_local * width, inter))
+        down = torch.ops.hpu.fp8_gemm_v2(
+            in_fp8.reshape(n_local, width, inter),
+            False,
+            w2_fp8,
+            False,
+            None,
+            torch.bfloat16,
+            in_scale.reshape(n_local, width, 1),
+            s2_ch,
+            None,
+            False,
+        )
+        dst_tok = torch.where(valid.reshape(-1), tok_mat, dummy_tok)
+        out_padded.index_add_(0, dst_tok, down.reshape(n_local * width, h).float())
+
+    if tail_2d_enabled and max_c > main_width:
+        out_real = out_padded[:m]
+        tail_align = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_TAIL_ALIGN", 256)
+        cur_start = 0
+        for e_idx, c_val in enumerate(counts_cpu):
+            if c_val > main_width:
+                s0 = cur_start + main_width
+                s1 = cur_start + c_val
+                tail_len = s1 - s0
+                tail_pad = ((tail_len + tail_align - 1) // tail_align) * tail_align
+                pad_rem = tail_pad - tail_len
+                tok_e = s_tok[s0:s1]
+                if pad_rem > 0:
+                    tok_pad = torch.cat((tok_e, tok_e[:1].expand(pad_rem)), dim=0)
+                    w_e = torch.cat(
+                        (s_w[s0:s1], torch.zeros((pad_rem,), dtype=s_w.dtype, device=device)),
+                        dim=0,
+                    ).unsqueeze(-1)
+                else:
+                    tok_pad = tok_e
+                    w_e = s_w[s0:s1].unsqueeze(-1)
+                a_e = x_u8.index_select(0, tok_pad).view(torch.float8_e4m3fn)
+                as_e = x_scale_c.index_select(0, tok_pad).reshape(-1, 1)
+                gu_e = torch.ops.hpu.fp8_gemm_v2(
+                    a_e,
+                    False,
+                    w13_fp8[e_idx],
+                    False,
+                    None,
+                    torch.bfloat16,
+                    as_e,
+                    s13_ch[e_idx],
+                    None,
+                    False,
+                )
+                g_e, u_e = gu_e.chunk(2, dim=-1)
+                mid_e = (F.silu(g_e.float().clamp(max=10.0)) * u_e.float().clamp(-10.0, 10.0) * w_e).to(torch.bfloat16)
+                in_e, ins_e = _safe_op_dq(mid_e)
+                dn_e = torch.ops.hpu.fp8_gemm_v2(
+                    in_e,
+                    False,
+                    w2_fp8[e_idx],
+                    False,
+                    None,
+                    torch.bfloat16,
+                    ins_e.reshape(-1, 1),
+                    s2_ch[e_idx],
+                    None,
+                    False,
+                )
+                out_real.index_add_(0, tok_e, dn_e[:tail_len].float())
+            cur_start += c_val
+
+    out = out_padded[:m]
+    return out if out_dtype == torch.float32 else out.to(out_dtype)
+
+
+@torch._dynamo.disable
+def _routed_experts_n256_prefill_eager(
+    x_fp8: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    first_expert: int,
+    n_local: int,
+    q13: torch.Tensor,
+    q2: torch.Tensor,
+    s13: torch.Tensor,
+    s2: torch.Tensor,
+    lookup: torch.Tensor | None,
+    ch13: torch.Tensor,
+    ch2: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Prefill N256 MoE path (>768 rows): 1x-decode FP8 3D batched path with grouped fallback."""
+    if not is_exact_mode() and os.environ.get("DEEPINFER_HPU_N256_PREFILL_FAST", "1") != "0":
+        fast_out = _routed_experts_n256_prefill_1x_fp8(
+            x_fp8,
+            x_scale,
+            topk_idx,
+            topk_weights,
+            first_expert,
+            n_local,
+            q13,
+            q2,
+            s13,
+            s2,
+            lookup,
+            ch13,
+            ch2,
+            out_dtype,
+        )
+        if fast_out is not None:
+            return fast_out
+    m = topk_idx.shape[0]
+    row_chunk = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_ROW_CHUNK", 8192)
+    p_br = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_BR", 64)
+    p_chunk = _env_pos_int("DEEPINFER_HPU_N256_EAGER_CHUNK", max(1, min(16, 384 // p_br)))
+    p_mult = _env_pos_int("DEEPINFER_HPU_N256_PREFILL_PAD_MULT", 16)
+    if m <= row_chunk:
+        return routed_experts_n256_grouped_fp8(
+            x_fp8,
+            x_scale,
+            topk_idx,
+            topk_weights,
+            first_expert,
+            n_local,
+            q13,
+            q2,
+            s13,
+            s2,
+            lookup,
+            ch13,
+            ch2,
+            rows=p_br,
+            max_blocks=None,
+            out_dtype=out_dtype,
+            _chunk_lim=p_chunk,
+            _pad_mult=p_mult,
+        )
+    # Slice uint8 view instead of float8 to avoid Gaudi2 strided-view corruption on float8 tensors.
+    x_u8 = x_fp8.contiguous().view(torch.uint8)
+    parts: list[torch.Tensor] = []
+    for start in range(0, m, row_chunk):
+        stop = min(start + row_chunk, m)
+        x_slice = x_u8[start:stop].contiguous().view(torch.float8_e4m3fn)
+        parts.append(
+            routed_experts_n256_grouped_fp8(
+                x_slice,
+                x_scale[start:stop].contiguous(),
+                topk_idx[start:stop],
+                topk_weights[start:stop],
+                first_expert,
+                n_local,
+                q13,
+                q2,
+                s13,
+                s2,
+                lookup,
+                ch13,
+                ch2,
+                rows=p_br,
+                max_blocks=None,
+                out_dtype=out_dtype,
+                _chunk_lim=p_chunk,
+                _pad_mult=p_mult,
+            )
+        )
+    return torch.cat(parts, dim=0)
+
+
+def routed_experts_n256_grouped_fp8(
+    x_fp8: torch.Tensor | None,
+    x_scale: torch.Tensor | None,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    first_expert: int,
+    n_local: int,
+    q13: torch.Tensor,
+    q2: torch.Tensor,
+    s13: torch.Tensor,
+    s2: torch.Tensor,
+    lookup: torch.Tensor | None,
+    ch13: torch.Tensor,
+    ch2: torch.Tensor,
+    *,
+    rows: int | None = None,
+    moe_tier: int = 1,
+    max_blocks: int | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+    packed_packet: torch.Tensor | None = None,
+    _chunk_lim: int | None = None,
+    _pad_mult: int = 16,
+) -> torch.Tensor:
+    """Run EP8-local grouped N256 MoE from pre-quantized ``(x_fp8, x_scale)``.
+
+    Uses static inverse-gather (``inv_routes`` + trailing zero sentinel row + FP32 sum over
+    ``k``) instead of ``index_add_``. Zero CPU sync.
+    """
+    m, k = topk_idx.shape
+    device = topk_idx.device if x_fp8 is None else x_fp8.device
+    if x_fp8 is not None:
+        h = x_fp8.shape[1]
+    elif packed_packet is not None:
+        h = (packed_packet.shape[1] - 1 - 2 * k) * 4
+    else:
+        raise ValueError("Either x_fp8 or packed_packet must be provided")
+    if m == 0:
+        return torch.empty((0, h), dtype=out_dtype, device=device)
+
+    default_rows, default_cap = select_n256_compile_config(m, n_local, moe_tier)
+    block_rows = default_rows if rows is None else rows
+    if max_blocks is not None:
+        cap_limit = max_blocks
+    elif not torch.compiler.is_compiling() and m > 768:
+        cap_limit = None
+    else:
+        cap_limit = default_cap
+
+    op_fast = get_custom_op("custom_deepseek_v41_grouped_n256_fast_fp8_gaudi2") if device.type == "hpu" else None
+    if (
+        device.type == "hpu"
+        and op_fast is not None
+        and x_fp8 is not None
+        and x_scale is not None
+        and not is_exact_mode()
+        and rows is None
+        and max_blocks is None
+        and n_local >= 32
+        and 48 < m <= 768
+    ):
+        if m <= 256:
+            br = _env_pos_int("DEEPINFER_HPU_N256_FIXED48_BR_C32", 12)
+            gt = _env_pos_int("DEEPINFER_HPU_N256_FIXED48_TAIL_C32", 4)
+        elif m <= 512:
+            br = _env_pos_int("DEEPINFER_HPU_N256_FIXED48_BR_C64", 16)
+            gt = _env_pos_int("DEEPINFER_HPU_N256_FIXED48_TAIL_C64", 4)
+        else:
+            br = _env_pos_int("DEEPINFER_HPU_N256_FIXED48_BR_C128", 24)
+            gt = _env_pos_int("DEEPINFER_HPU_N256_FIXED48_TAIL_C128", 10)
+        return routed_experts_n256_direct_fixed48(
+            x_fp8,
+            x_scale,
+            topk_idx,
+            topk_weights,
+            first_expert,
+            n_local,
+            q13,
+            q2,
+            s13,
+            s2,
+            lookup,
+            ch13,
+            ch2,
+            block_rows=br,
+            g_tail=gt,
+            out_dtype=out_dtype,
+        )
+
+    if (
+        device.type == "hpu"
+        and _chunk_lim is None
+        and x_fp8 is not None
+        and x_scale is not None
+        and not is_exact_mode()
+        and not torch.compiler.is_compiling()
+        and rows is None
+        and max_blocks is None
+        and m > 768
+    ):
+        return _routed_experts_n256_prefill_eager(
+            x_fp8,
+            x_scale,
+            topk_idx,
+            topk_weights,
+            first_expert,
+            n_local,
+            q13,
+            q2,
+            s13,
+            s2,
+            lookup,
+            ch13,
+            ch2,
+            out_dtype,
+        )
+
+    local_ids = topk_idx - first_expert
+    is_local = (local_ids >= 0) & (local_ids < n_local)
+    use_onehot_reduce = block_rows == 1 and cap_limit is not None and cap_limit > 0 and m <= 64
+    if block_rows == 1 and cap_limit is not None and cap_limit > 0:
+        flat_local = local_ids.reshape(-1).to(torch.int32)
+        flat_is_local = is_local.reshape(-1)
+        routes = flat_local.numel()
+        if routes * (n_local + 1) >= 2**31:
+            raise ValueError(f"Route sort key exceeds int32 capacity: {routes=}, {n_local=}")
+        ar = torch.arange(routes, dtype=torch.int32, device=device)
+        sentinel = n_local * routes + routes
+        keys = torch.where(flat_is_local, flat_local * routes + ar, sentinel)
+        take = min(cap_limit, routes)
+        op_tids = (
+            get_custom_op("custom_deepseek_v41_topk_ids_gaudi2")
+            if (
+                device.type == "hpu"
+                and not is_exact_mode()
+                and routes <= 4096
+                and (n_local + 1) * routes < (1 << 24)
+            )
+            else None
+        )
+        if op_tids is not None:
+            neg_vals, picked_ids = op_tids((-keys).float().reshape(1, routes), ar.reshape(1, routes), take)
+            vals = (-neg_vals).to(torch.int32).reshape(take)
+            valid = vals < sentinel
+            slots_1d = torch.where(valid, picked_ids.reshape(take).long(), 0)
+        else:
+            vals, _ = torch.topk(keys, take, largest=False, sorted=True)
+            valid = vals < sentinel
+            slots_1d = torch.where(valid, vals % routes, 0).long()
+        empty_eid = 0 if _has_fast_grouped_n256() else -1
+        experts = torch.where(valid, vals // routes, empty_eid).reshape(1, take).to(torch.int32).contiguous()
+        if use_onehot_reduce:
+            inv_routes = None
+        else:
+            inv = torch.full((routes + 1,), take, dtype=torch.int32, device=device)
+            dst = torch.where(valid, slots_1d.to(torch.int32), routes).long()
+            inv.scatter_(0, dst, torch.arange(take, dtype=torch.int32, device=device))
+            inv_routes = inv[:routes].long()
+        slots = torch.where(valid, slots_1d, -1).reshape(take, 1)
+        capacity = take
+    else:
+        experts, slots, inv_routes = device_route_blocks_ep8(
+            local_ids, is_local, n_local, block_rows, max_blocks=cap_limit, pad_mult=_pad_mult
+        )
+        capacity = slots.shape[0]
+
+    flat_weights = topk_weights.reshape(-1).float()
+    lookup_dev = mxfp4_bf16_lut(device) if lookup is None else lookup.contiguous()
+
+    if device.type == "hpu":
+        op = op_fast if (op_fast is not None and 1 <= block_rows <= 1024) else None
+        if op is None:
+            op = get_custom_op("custom_deepseek_v41_grouped_n256_fp8_gaudi2")
+        if op is None:
+            raise RuntimeError(
+                "custom_deepseek_v41_grouped_n256_fp8_gaudi2 is unavailable; ensure TPC custom ops are built and enabled"
+            )
+    else:
+        op = None
+
+    use_fast_op = op is not None and op is op_fast
+    if _chunk_lim is not None and _chunk_lim > 0:
+        chunk_lim = min(MAX_GROUP_CHUNKS, _chunk_lim)
+    else:
+        chunk_lim = (
+            MAX_GROUP_CHUNKS
+            if torch.compiler.is_compiling()
+            else min(MAX_GROUP_CHUNKS, max(1, int(os.environ.get("DEEPINFER_HPU_N256_EAGER_CHUNK", str(max(1, min(16, 384 // block_rows)))))))
+        )
+    if (
+        use_fast_op
+        and m > 768
+        and block_rows >= 32
+        and os.environ.get("DEEPINFER_HPU_N256_PREFILL_ALLOW_BIG_CHUNK", "0") != "1"
+    ):
+        chunk_lim = min(chunk_lim, max(1, min(16, 384 // block_rows)))
+    c0 = h // 4
+    use_packed_gather = (
+        packed_packet is not None
+        and not is_exact_mode()
+        and capacity <= chunk_lim
+        and packed_packet.dtype == torch.int32
+        and packed_packet.size(0) == m
+        and packed_packet.size(1) >= c0 + 1
+    )
+    if not use_packed_gather:
+        if x_fp8 is not None and x_scale is not None:
+            quant_u8 = x_fp8.contiguous().view(torch.uint8)
+            scale_c = x_scale.contiguous()
+        elif packed_packet is not None:
+            quant_u8 = packed_packet[:, :c0].contiguous().view(torch.uint8)
+            scale_c = packed_packet[:, c0 : c0 + 1].contiguous().view(torch.float32)
+        else:
+            raise ValueError("Either (x_fp8, x_scale) or packed_packet must be provided")
+    group_chunks: list[torch.Tensor] = []
+    for start in range(0, capacity, chunk_lim):
+        stop = min(start + chunk_lim, capacity)
+        c_blocks = stop - start
+        c_experts = experts[:, start:stop]
+        if use_fast_op:
+            c_experts = torch.where(c_experts >= 0, c_experts, 0)
+        c_experts = c_experts.contiguous()
+        c_slots = slots[start:stop]
+        c_valid = c_slots >= 0
+        c_safe = c_slots.clamp(min=0)
+        c_tok = c_safe // k
+        flat_tok = c_tok.reshape(-1)
+
+        if use_packed_gather:
+            sel_p = packed_packet.index_select(0, flat_tok)
+            a_fp8 = sel_p[:, :c0].contiguous().reshape(c_blocks, block_rows, c0).view(torch.uint8).view(torch.float8_e4m3fn)
+            a_scale = sel_p[:, c0 : c0 + 1].contiguous().reshape(c_blocks, block_rows, 1).view(torch.float32)
+        else:
+            # Index via uint8 view because Gaudi2 corrupts float8 tensors in index/gather ops.
+            a_fp8 = quant_u8.index_select(0, flat_tok).reshape(c_blocks, block_rows, h).view(torch.float8_e4m3fn).contiguous()
+            a_scale = scale_c.index_select(0, flat_tok).reshape(c_blocks, block_rows, 1).contiguous()
+        c_route_w = flat_weights.index_select(0, c_safe.reshape(-1)).reshape(c_blocks, block_rows)
+        c_route_w = torch.where(c_valid, c_route_w, 0.0).to(torch.float32).contiguous()
+
+        if op is not None:
+            group_out = op(a_fp8, a_scale, c_experts, c_route_w, q13, q2, s13, s2, lookup_dev, ch13, ch2)
+        else:
+            group_out = _cpu_grouped_n256_fallback(a_fp8, a_scale, c_experts, c_route_w, q13, q2, s13, s2)
+        group_chunks.append(group_out.reshape(c_blocks * block_rows, h))
+
+    if not group_chunks:
+        return torch.zeros((m, h), dtype=out_dtype, device=device)
+    flat_out = group_chunks[0] if len(group_chunks) == 1 else torch.cat(group_chunks, dim=0)
+    if use_onehot_reduce:
+        tok_1d = (slots_1d // k).reshape(1, take)
+        tok_ids = torch.arange(m, dtype=tok_1d.dtype, device=device).unsqueeze(1)
+        mask = (tok_ids == tok_1d) & valid.unsqueeze(0)
+        if not is_exact_mode() and out_dtype == flat_out.dtype:
+            total = torch.mm(mask.to(flat_out.dtype), flat_out)
+        else:
+            total = torch.mm(mask.float(), flat_out.float())
+    else:
+        zero_row = torch.zeros((1, h), dtype=flat_out.dtype, device=device)
+        padded_out = torch.cat((flat_out, zero_row), dim=0)
+        ordered = padded_out.index_select(0, inv_routes).reshape(m, k, h)
+        total = ordered.float().sum(dim=1)
+    return total if out_dtype == torch.float32 else total.to(out_dtype)
+
+
+def routed_experts_n256_grouped(
+    hidden_states_bf16: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    first_expert: int,
+    n_local: int,
+    q13: torch.Tensor,
+    q2: torch.Tensor,
+    s13: torch.Tensor,
+    s2: torch.Tensor,
+    lookup: torch.Tensor | None,
+    ch13: torch.Tensor,
+    ch2: torch.Tensor,
+    *,
+    rows: int | None = None,
+    moe_tier: int = 1,
+    max_blocks: int | None = None,
+) -> torch.Tensor:
+    """Quantize BF16 ``hidden_states_bf16`` via ``dynamic_quant_bf16`` and run grouped N256 routed experts."""
+    quant_fp8, scales_f32 = dynamic_quant_bf16(hidden_states_bf16)
+    return routed_experts_n256_grouped_fp8(
+        quant_fp8,
+        scales_f32,
+        topk_idx,
+        topk_weights,
+        first_expert,
+        n_local,
+        q13,
+        q2,
+        s13,
+        s2,
+        lookup,
+        ch13,
+        ch2,
+        rows=rows,
+        moe_tier=moe_tier,
+        max_blocks=max_blocks,
+        out_dtype=torch.bfloat16,
+    )
